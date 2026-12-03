@@ -1,6 +1,6 @@
 # 剩余功能开发计划
 
-- **状态：待审核**
+- **状态：T01 已验证，待 diff 验收。** [T01 验证记录](plan/t01_startup_wrap.md)
 - **当前基线：** `18decb8`，Phase 0–5 已纳入 `main`。
 - **范围：** P0 修复现有 RTP 接收问题，P1 补齐已预留功能，P2 为浏览器互通单独确认范围。原始项目需求见 [项目需求](plan/original_project_brief.md)，基线验证见 [Phase 5 报告](plan/phase5_report.md)。
 
