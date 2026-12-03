@@ -4,6 +4,7 @@
 #include "network/rtcp_feedback.hpp"
 #include "network/rtcp_sender_report.hpp"
 #include "network/rtp_source.hpp"
+#include "network/rtp_pcmu_track.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -97,6 +98,40 @@ void jitter_overflow() {
     const auto& stats = jitter.stats();
     check(jitter.empty() && stats.received == 6 && stats.delivered == 4);
     check(stats.overflow_dropped == 1 && stats.lost == 1 && stats.duplicates == 1);
+}
+
+void rtp_pcmu_track() {
+    constexpr std::uint32_t ssrc = 7;
+    RtpPcmuTrack track(ssrc, 8, 30);
+    using Route = RtpPcmuTrack::Route;
+    check(track.route(RtpHeader{.payload_type = 96, .ssrc = 8}) == Route::Video);
+    check(track.route(RtpHeader{.ssrc = 8}) == Route::Ignore);
+    check(track.route(RtpHeader{.payload_type = 96, .ssrc = ssrc}) == Route::Ignore);
+    const RtpHeader first{.sequence = 65535, .timestamp = 0xfffffffe, .ssrc = ssrc};
+    const RtpHeader second{.sequence = 0, .timestamp = 0, .ssrc = ssrc};
+    check(track.route(first) == Route::Audio);
+    const std::uint8_t before_wrap[] = {0x80, 0x00};
+    const std::uint8_t after_wrap[] = {0xff, 0x7f, 0xfe, 0x7e};
+    track.push(second, after_wrap, 100);
+    track.push(first, before_wrap, 101);
+    track.push(second, after_wrap, 102);
+    track.push(RtpHeader{.sequence = 2, .timestamp = 6, .ssrc = ssrc}, before_wrap, 103);
+    track.push(RtpHeader{.sequence = 3, .ssrc = ssrc}, {}, 104);
+    const std::vector<std::uint8_t> oversized(kMaxPcmuSamples + 1);
+    track.push(RtpHeader{.sequence = 4, .ssrc = ssrc}, oversized, 105);
+
+    check(!track.pop_due(130));
+    const auto a = track.pop_due(133);
+    const auto b = track.pop_due(133);
+    const auto c = track.pop_due(133);
+    check(a && a->rtp_timestamp == 0xfffffffe &&
+          a->samples == std::vector<std::int16_t>{32124, -32124});
+    check(b && b->rtp_timestamp == 0 && b->samples == std::vector<std::int16_t>{0, 0, 8, -8});
+    check(c && c->rtp_timestamp == 6 && !track.pop_due(133));
+    check(track.jitter_stats().lost == 1 && track.jitter_stats().duplicates == 1);
+    check(track.stats().decoded_blocks == 3 && track.stats().decoded_samples == 8);
+    check(track.stats().invalid_payloads == 2 && track.stats().timestamp_discontinuities == 1 &&
+          track.stats().timestamp_gap_samples == 2);
 }
 
 void rtcp_feedback() {
@@ -311,6 +346,7 @@ int main(int argc, char** argv) {
         {"rtp_restart", rtp_restart},
         {"rtcp_feedback", rtcp_feedback},
         {"rtcp_sender_report", rtcp_sender_report},
+        {"rtp_pcmu_track", rtp_pcmu_track},
         {"h264_assembly", h264_assembly}, {"h264_recovery", h264_recovery},
         {"queue_close", queue_close},
     };
