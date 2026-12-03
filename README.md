@@ -63,6 +63,43 @@ rtc_video_engine.exe test.mp4 shaders 30
 
 显示 30 帧后程序会退出。省略帧数或填 `0` 时，可按 Esc 或关闭窗口结束播放。第四个位置参数可指定 PPM 截图路径，例如 `rtc_video_engine.exe test.mp4 shaders 30 shot.ppm`。
 
+## Edge 向播放器发送 WebRTC 视频
+
+Windows x64 上使用与上文相同的工具链，另建目录并开启 WebRTC。vcpkg 端口需提供 libdatachannel 0.24.6，项目清单会启用其 `srtp` feature。
+
+```bat
+cmake -S . -B build-webrtc -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release ^
+  "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
+  -DVCPKG_TARGET_TRIPLET=x64-windows -DRTC_ENABLE_BROWSER_VIDEO=ON
+cmake --build build-webrtc
+```
+
+在项目根目录运行下面的命令。程序会创建全新的信令目录 `session-1` 并写入 `offer.sdp`，等对端就绪后打开播放器。每次运行使用新的目录名。
+
+```bat
+cd build-webrtc
+rtc_video_engine.exe test.mp4 shaders 30 browser.ppm --webrtc=session-1 --webrtc-timeout-ms=30000 --idle-exit-ms=5000
+```
+
+用另一个终端按 [T08 上游实验](plan/t08_webrtc_interoperability.md#运行与结果) 在回环地址提供官方 `main.html`。在 Edge 打开该页面，从项目根目录的 PowerShell 运行以下命令，将剪贴板中的 offer JSON 粘贴到页面，点击 Submit 并允许使用测试摄像头。
+
+```powershell
+$signal = 'build-webrtc/session-1'
+@{type='offer'; sdp=(Get-Content "$signal/offer.sdp" -Raw)} | ConvertTo-Json -Compress | Set-Clipboard
+```
+
+复制页面生成的完整 answer JSON，再在同一个 PowerShell 终端运行以下命令。接收端等文件改名完成后读取 SDP。
+
+```powershell
+$answer = Get-Clipboard -Raw | ConvertFrom-Json
+[IO.File]::WriteAllText((Join-Path (Resolve-Path $signal) 'answer.tmp'), $answer.sdp)
+Rename-Item "$signal/answer.tmp" 'answer.sdp'
+```
+
+协商完成后日志会报告 ICE 候选类型、DTLS 连接和 H.264 payload type。播放器显示 30 帧并保存 `browser.ppm`。把帧数设为 `0` 可持续播放，按 Esc 或关闭窗口退出。`--webrtc-check=DIR` 可单独验证连接并关闭会话。SDP 文件含 ICE 凭据和候选地址，实验结束后请清理本机信令目录。
+
+同机验证使用一条 H.264 视频轨。信令超时涵盖 ICE 收集、等待 answer 和建立连接。WebRTC 模式下，配置的空闲超时从开始播放阶段起计时，收到有效 RTP 后刷新。
+
 ## 完整示例：本机 RTP 收发与超时退出
 
 打开两个终端，都进入 `WebRTC\build-nmake`。先启动接收端，等日志出现 `RTP input` 后再启动发送端，以便收到开头的 SPS/PPS 和 IDR。UDP 使用单向数据报，这个示例通过地址和端口建立收发路径，无需握手。
