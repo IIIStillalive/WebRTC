@@ -13,5 +13,17 @@
           "swscale"
         ]
       }
-    ]
+    ],
+    "features": {
+      "browser-video": {
+        "description": "Receive browser H.264 video over WebRTC",
+        "dependencies": [
+          {
+            "name": "libdatachannel",
+            "default-features": false,
+            "features": ["srtp"]
+          }
+        ]
+      }
+    }
   }

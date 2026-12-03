@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
+option(RTC_ENABLE_BROWSER_VIDEO "Enable the libdatachannel H.264 receiver" OFF)
+if(RTC_ENABLE_BROWSER_VIDEO)
+    list(APPEND VCPKG_MANIFEST_FEATURES browser-video)
+    list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
+endif()
 project(rtc_video_engine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -43,6 +48,13 @@ add_executable(rtc_video_engine
     src/renderer/gl_renderer.cpp
     src/renderer/shader.cpp
 )
+
+if(RTC_ENABLE_BROWSER_VIDEO)
+    find_package(LibDataChannel 0.24.6 EXACT CONFIG REQUIRED)
+    target_sources(rtc_video_engine PRIVATE src/network/webrtc_receiver.cpp)
+    target_link_libraries(rtc_video_engine PRIVATE LibDataChannel::LibDataChannel)
+    target_compile_definitions(rtc_video_engine PRIVATE RTC_BROWSER_VIDEO=1)
+endif()
 
 target_include_directories(rtc_video_engine PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include

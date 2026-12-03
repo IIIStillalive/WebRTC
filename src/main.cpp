@@ -6,6 +6,8 @@
 //
 // Optional flags (after the positional arguments):
 //   --rtp=PORT                receive H.264 over RTP on this UDP port instead of a file
+//   --webrtc-check=DIR        test a browser WebRTC connection and close it
+//   --webrtc-timeout-ms=N     total time to negotiate (default 30000)
 //   --jitter-capacity=N       jitter buffer capacity in packets (default 64)
 //   --jitter-delay-ms=N       jitter buffer playout delay (default 30)
 //   --idle-exit-ms=N          RTP diagnostics: after the first frame, exit after N ms without packets (0=off)
@@ -26,6 +28,9 @@
 #include "app/rtc_client.hpp"
 #include "codec/video_decoder.hpp"
 #include "network/rtp_pcmu_track.hpp"
+#ifdef RTC_BROWSER_VIDEO
+#include "network/webrtc_receiver.hpp"
+#endif
 
 #include <charconv>
 #include <cstdio>
@@ -43,6 +48,8 @@ int main(int argc, char** argv) {
     int frame_limit = 0;
     bool request_d3d11va = false;
     int adapter = -1;
+    std::string webrtc_check_dir;
+    int webrtc_timeout_ms = 30000;
 
     rtc::RtcClient::Config config;
 
@@ -67,6 +74,21 @@ int main(int argc, char** argv) {
             config.pace_source = false;
         } else if (arg.rfind("--rtp=", 0) == 0) {
             config.rtp_port = std::atoi(arg.c_str() + std::strlen("--rtp="));
+        } else if (arg.starts_with("--webrtc-check=")) {
+            webrtc_check_dir = arg.substr(std::strlen("--webrtc-check="));
+            if (webrtc_check_dir.empty()) {
+                std::fprintf(stderr, "[app] --webrtc-check requires a fresh directory\n");
+                return EXIT_FAILURE;
+            }
+        } else if (arg.starts_with("--webrtc-timeout-ms=")) {
+            const auto* end = arg.data() + arg.size();
+            const auto parsed = std::from_chars(arg.data() + std::strlen("--webrtc-timeout-ms="),
+                                                end, webrtc_timeout_ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                webrtc_timeout_ms < 1 || webrtc_timeout_ms > 300000) {
+                std::fprintf(stderr, "[app] --webrtc-timeout-ms requires 1..300000\n");
+                return EXIT_FAILURE;
+            }
         } else if (arg.rfind("--jitter-capacity=", 0) == 0) {
             config.jitter_capacity =
                 static_cast<std::size_t>(std::strtoul(arg.c_str() + std::strlen("--jitter-capacity="),
@@ -154,6 +176,25 @@ int main(int argc, char** argv) {
 
     config.display_frame_limit = frame_limit;
     config.screenshot_path = screenshot_path;
+    if (!webrtc_check_dir.empty()) {
+#ifdef RTC_BROWSER_VIDEO
+        if (config.rtp_port != 0) {
+            std::fprintf(stderr, "[app] WebRTC and --rtp are mutually exclusive\n");
+            return EXIT_FAILURE;
+        }
+        rtc::network::WebRtcReceiver receiver;
+        std::string error;
+        if (!receiver.connect(webrtc_check_dir, std::chrono::milliseconds(webrtc_timeout_ms), error)) {
+            std::fprintf(stderr, "[webrtc] %s\n", error.c_str());
+            return EXIT_FAILURE;
+        }
+        receiver.close();
+        return EXIT_SUCCESS;
+#else
+        std::fprintf(stderr, "[app] WebRTC requires an RTC_ENABLE_BROWSER_VIDEO build\n");
+        return EXIT_FAILURE;
+#endif
+    }
     if (config.rtcp_feedback_port != 0 && config.rtp_port <= 0) {
         std::fprintf(stderr, "[app] --rtcp-pli requires --rtp\n");
         return EXIT_FAILURE;
