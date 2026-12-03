@@ -15,6 +15,8 @@
 //   --audio-ssrc=N            enable PCMU/8000 mono RTP on this SSRC
 //   --mute-audio              play zero PCM while keeping the audio device active
 //   --av-sync=MS              use the audio playback clock and this audio prebuffer
+//   --hw-decode=d3d11va      request Windows H.264 hardware decoding
+//   --hw-adapter=N           select a DXGI adapter index
 //   --unpaced                 push packets without the media clock (queue stress)
 //   --pause-after=N           self-test: pause at displayed frame N
 //   --pause-ms=N              self-test: pause duration in milliseconds
@@ -22,6 +24,7 @@
 //   --frame-capacity=N        FrameQueue capacity
 
 #include "app/rtc_client.hpp"
+#include "codec/video_decoder.hpp"
 #include "network/rtp_pcmu_track.hpp"
 
 #include <charconv>
@@ -38,6 +41,8 @@ int main(int argc, char** argv) {
     std::string shader_dir = "shaders";
     std::string screenshot_path;
     int frame_limit = 0;
+    bool request_d3d11va = false;
+    int adapter = -1;
 
     rtc::RtcClient::Config config;
 
@@ -119,6 +124,19 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[app] --av-sync requires 1..1500 ms of audio prebuffer\n");
                 return EXIT_FAILURE;
             }
+        } else if (arg.rfind("--hw-decode=", 0) == 0) {
+            if (arg != "--hw-decode=d3d11va") {
+                std::fprintf(stderr, "[app] supported option: --hw-decode=d3d11va\n");
+                return EXIT_FAILURE;
+            }
+            request_d3d11va = true;
+        } else if (arg.rfind("--hw-adapter=", 0) == 0) {
+            const auto* end = arg.data() + arg.size();
+            const auto parsed = std::from_chars(arg.data() + std::strlen("--hw-adapter="), end, adapter);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || adapter < 0) {
+                std::fprintf(stderr, "[app] invalid DXGI adapter index\n");
+                return EXIT_FAILURE;
+            }
         } else if (arg.rfind("--pause-after=", 0) == 0) {
             config.pause_after_frame = std::atoi(arg.c_str() + std::strlen("--pause-after="));
         } else if (arg.rfind("--pause-ms=", 0) == 0) {
@@ -158,6 +176,16 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
+    if (adapter >= 0 && !request_d3d11va) {
+        std::fprintf(stderr, "[app] --hw-adapter requires --hw-decode=d3d11va\n");
+        return EXIT_FAILURE;
+    }
+    if (request_d3d11va) {
+        config.decoder_factory = [adapter] {
+            return std::make_unique<rtc::codec::VideoDecoder>(
+                rtc::codec::VideoDecoder::Mode::D3D11VA, adapter);
+        };
+    }
     rtc::RtcClient client;
     client.set_config(config);
 

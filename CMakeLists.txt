@@ -58,7 +58,7 @@ target_link_libraries(rtc_video_engine PRIVATE
     ${FFMPEG_LIBRARIES}
 )
 if(WIN32)
-    target_link_libraries(rtc_video_engine PRIVATE winmm)
+    target_link_libraries(rtc_video_engine PRIVATE winmm dxgi)
 endif()
 
 if(MSVC)
@@ -153,6 +153,9 @@ if(BUILD_TESTING)
     target_include_directories(rtc_decoder_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_include_directories(rtc_decoder_tests SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
     target_link_libraries(rtc_decoder_tests PRIVATE ${FFMPEG_LIBRARIES})
+    if(WIN32)
+        target_link_libraries(rtc_decoder_tests PRIVATE dxgi)
+    endif()
     if(MSVC)
         target_compile_options(rtc_decoder_tests PRIVATE /utf-8 /W4 /permissive-)
     endif()

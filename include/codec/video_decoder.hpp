@@ -5,6 +5,7 @@
 #include "common/video_types.hpp"
 
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace rtc::codec {
@@ -37,7 +38,9 @@ public:
 
 class VideoDecoder final : public VideoDecoderBackend {
 public:
-    VideoDecoder() = default;
+    enum class Mode { Software, D3D11VA };
+    explicit VideoDecoder(Mode mode = Mode::Software, int adapter_index = -1)
+        : mode_(mode), adapter_index_(adapter_index) {}
     VideoDecoder(const VideoDecoder&) = delete;
     VideoDecoder& operator=(const VideoDecoder&) = delete;
     ~VideoDecoder() override;
@@ -71,9 +74,13 @@ private:
 
     AvCodecContextPtr context_;
     AvFramePtr receive_frame_;
+    AvFramePtr transfer_frame_;
     AvPacketPtr send_packet_;
     SwsContextPtr sws_;
     AVRational time_base_{0, 1};
+    const Mode mode_;
+    const int adapter_index_;
+    std::optional<bool> last_output_hardware_;
 
     int sws_width_ = 0;
     int sws_height_ = 0;
