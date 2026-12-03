@@ -1,6 +1,7 @@
 #include "common/bounded_queue.hpp"
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
+#include "network/rtp_source.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -93,6 +94,38 @@ void jitter_overflow() {
     const auto& stats = jitter.stats();
     check(jitter.empty() && stats.received == 6 && stats.delivered == 4);
     check(stats.overflow_dropped == 1 && stats.lost == 1 && stats.duplicates == 1);
+}
+
+void rtp_restart() {
+    using Action = RtpSource::Action;
+    const std::uint8_t sps[] = {0x78, 0, 1, 0x67, 0, 1, 0x68};
+    const std::uint8_t slice[] = {0x61};
+    const auto packet = [](std::uint16_t sequence, std::uint32_t timestamp,
+                           std::uint32_t ssrc = 1, std::uint8_t pt = 96) {
+        return RtpHeader{.payload_type = pt, .sequence = sequence, .timestamp = timestamp, .ssrc = ssrc};
+    };
+
+    RtpSource same;
+    check(same.observe(packet(12000, 900000), slice, 0) == Action::Accept);
+    check(same.observe(packet(0, 0), sps, 500000) == Action::Drop);
+    check(same.observe(packet(10000, 720000), slice, 800000) == Action::Drop);
+    check(same.observe(packet(10001, 720000), slice, 801000) == Action::Drop);
+    check(same.observe(packet(0, 0), sps, 900000) == Action::Hold);
+    check(same.observe(packet(0, 0), sps, 901000) == Action::Drop);
+    check(same.observe(packet(1, 0), slice, 902000) == Action::Restart);
+    check(same.observe(packet(12001, 900000), slice, 903000) == Action::Drop);
+    check(same.observe(packet(2, 3000), slice, 904000) == Action::Accept);
+
+    RtpSource different;
+    check(different.observe(packet(65535, 0xfffff000), slice, 0) == Action::Accept);
+    check(different.observe(packet(0, 0x1000), slice, 800000) == Action::Accept);
+    check(different.observe(packet(10, 0, 2), sps, 900000) == Action::Drop);
+    check(different.observe(packet(10, 0, 2, 97), sps, 1700000) == Action::Drop);
+    check(different.observe(packet(65535, 0, 2), sps, 1700000) == Action::Hold);
+    check(different.observe(packet(0, 0, 2), slice, 2000000) == Action::Hold);
+    check(different.observe(packet(1, 0, 2), slice, 2001000) == Action::Restart);
+    check(different.observe(packet(1, 0x2000), slice, 2002000) == Action::Drop);
+    check(different.observe(packet(2, 3000, 2), slice, 2003000) == Action::Accept);
 }
 
 bool push(H264Depacketizer& depacketizer, H264AccessUnit& au, std::uint16_t sequence,
@@ -188,6 +221,7 @@ int main(int argc, char** argv) {
     const std::pair<std::string_view, void (*)()> cases[] = {
         {"jitter_order", jitter_order}, {"jitter_startup_wrap", jitter_startup_wrap},
         {"jitter_overflow", jitter_overflow},
+        {"rtp_restart", rtp_restart},
         {"h264_assembly", h264_assembly}, {"h264_recovery", h264_recovery},
         {"queue_close", queue_close},
     };
