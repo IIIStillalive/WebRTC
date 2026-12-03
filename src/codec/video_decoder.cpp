@@ -94,6 +94,7 @@ VideoFrame VideoDecoder::make_output_frame(AVFrame* source, std::string* error) 
     converted->format = AV_PIX_FMT_YUV420P;
     converted->width = source->width;
     converted->height = source->height;
+    converted->pts = source->pts;
     if (av_frame_get_buffer(converted.get(), 0) < 0) {
         *error = "av_frame_get_buffer failed";
         return {};

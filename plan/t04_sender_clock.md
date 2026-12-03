@@ -39,7 +39,7 @@ rtp_sender.exe test.mp4 127.0.0.1 5306 --rtcp-listen=5307 --drop-at-frame=60
 
 ## 实测结果
 
-独立 MSVC + NMake 构建成功，9/9 CTest 通过。
+独立 MSVC + NMake 构建成功，10/10 CTest 通过。YUV422P 解码回归在修复前复现了像素格式转换时丢失 PTS，修复后转换为 YUV420P 仍保留原始时间戳 `120000`。
 
 | 场景 | 结果 |
 | --- | --- |
