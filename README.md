@@ -1,198 +1,121 @@
-# rtc_video_engine — C++ RTC video client prototype
+# rtc_video_engine
 
-Phase-by-phase implementation of a real-time video client:
+这是一个面向 Windows 的 C++20 实时视频接收与播放原型。你可以用它播放本地视频，也可以用仓库自带的发送器把 H.264 视频打包成 RTP，经 UDP 发送给播放器，观察包重排、丢包恢复、解码、渲染和超时退出。项目目前完成到 Phase 5，网络输入使用裸 RTP。浏览器 WebRTC 互通、信令、RTCP 和音频见 [后续计划](TASK.md)。
 
-```
-UDP socket -> RTP parser -> jitter buffer -> H.264 depacketizer -> PacketQueue
-           -> FFmpeg decoder -> FrameQueue -> OpenGL renderer (GLFW)
-```
+输入和解码各占一个工作线程，主线程负责 GLFW 窗口与 OpenGL 渲染。RTP 包先经过乱序缓冲，再重组为 H.264 访问单元，随后由 FFmpeg 解码。渲染端以三张 `GL_R8` 纹理上传 YUV420P，在 GLSL 中转换为 RGB。压缩包和解码帧通过有界队列传递，帧队列满时丢弃最旧帧。
 
-**Current state: Phase 5** — H.264 RTP over UDP through three threads:
+## 目录结构
 
-```
-UDP socket -> RTP parser -> jitter buffer (bounded 64+64) -> H.264 depacketizer
-          -> PacketQueue (bounded 24) -> VideoDecoder -> FrameQueue (bounded 3, drop-oldest)
-          -> render loop on the main thread (stale frames skipped)
-```
+| 路径 | 内容 |
+| --- | --- |
+| [`src/`](src) | C++ 实现。`main.cpp` 解析命令行，`app/` 管理线程和播放，`network/` 处理 UDP、RTP、乱序缓冲和 H.264 解包，`codec/` 封装解码，`renderer/` 负责 OpenGL 渲染。 |
+| [`include/`](include) | 与 `src/` 模块对应的头文件。`common/` 提供有界队列、播放时钟、视频类型和 FFmpeg 资源管理。 |
+| [`shaders/`](shaders) | GLSL 顶点和片元着色器，包括 YUV 到 RGB 的转换。 |
+| [`assets/`](assets) | 本地播放和 RTP 演示共用的 H.264 样片 `test.mp4`。 |
+| [`tools/`](tools) | RTP 发送器、媒体信息探测、首帧导出和分辨率切换样片生成工具。 |
+| [`tests/`](tests) | CTest 用例，覆盖乱序、序号回绕、重复包、丢包、H.264 解包与队列关闭。 |
+| [`plan/`](plan) | 原始需求、架构说明、阶段报告和验证记录。 |
+| [`temp/`](temp) | 针对原开发机器路径的构建脚本。其他机器可使用下文的命令。 |
+| [`.vscode/`](.vscode) | VS Code 的本地 CMake 配置示例，使用前按机器调整路径。 |
 
-Frame data goes to the GPU as three `GL_R8` textures and is converted to RGB in a GLSL
-fragment shader (BT.709 limited range, matrix/offset/range configurable) on a letterboxed
-quad in an OpenGL 3.3 Core window. The network thread handles RFC 3550 parsing, RFC 6184
-depacketization (Single NAL/STAP-A/FU-A), wrap-safe reordering, duplicate suppression and
-bounded loss recovery (wait for the next IDR). Queues report high-water marks, the render
-loop drops stale decoded frames under backlog, and per-second lines report receive rate,
-decode time/FPS and render FPS. The same pipeline still plays local files.
+根目录的 [`CMakeLists.txt`](CMakeLists.txt) 定义构建目标，[`vcpkg.json`](vcpkg.json) 声明 FFmpeg、GLFW、GLAD 依赖，[`TASK.md`](TASK.md) 记录待审核的后续任务。CMake 将程序、运行时 DLL、样片和着色器放在构建目录，构建目录由 Git 忽略。
 
-Phase 4 measurements against the in-repo sender: a normal 200-frame run displayed 200 frames
-with zero loss/duplicates/reordering, 0.16 ms average decode time and 35.02 video FPS; a
-wrap+duplicate+reorder run (sequence start 65530) consumed all 12213 packets with zero
-loss; a 2 s sender pause produced two renderer late-resyncs and no crash; a killed sender
-left the window responsive and WM_CLOSE still joined all threads and exited 0; an unpaced
-burst hit the exact queue caps (PacketQueue 8/8, FrameQueue 2/2) without deadlock. Exit
-code 2 is returned when a worker fails or no frame is ever displayed.
+## 配置与安装
 
-## Requirements
+### 1. 准备 Windows 工具链
 
-- Windows 10/11 + Visual Studio 2022/2026 C++ toolchain (verified with MSVC 14.52 at `G:\VS`)
-- CMake >= 3.20, Ninja
-- vcpkg manifest dependencies (`vcpkg.json`): glfw3, glad, ffmpeg (avcodec/avformat/swscale)
+- Windows 10/11 x64 和支持 OpenGL 3.3 Core 的显卡驱动。
+- 安装 Git 和 Visual Studio 或 Build Tools，选择 **使用 C++ 的桌面开发**，确保已安装 MSVC x64、Windows SDK 和 CMake 工具。
+- 从开始菜单打开 **x64 Native Tools Command Prompt for VS**。以下安装和运行示例使用 `cmd.exe`。用 `cl`、`cmake --version` 和 `nmake /?` 检查环境，项目要求 CMake 3.20 或更高版本。
 
-## Build
+### 2. 获取源码和 vcpkg
+
+以下示例把仓库和 vcpkg 放在同一父目录。如果已经装过 vcpkg，设置 `VCPKG_ROOT` 指向实际安装目录即可。参考 [Microsoft 的 vcpkg 与 CMake 安装说明](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started-vs)。
 
 ```bat
-call G:\VS\Common7\Tools\VsDevCmd.bat -arch=amd64
-cmake -S G:\WebRTC -B G:\WebRTC\build-ninja -G Ninja -DCMAKE_BUILD_TYPE=Debug ^
-      -DCMAKE_TOOLCHAIN_FILE=G:/vcpkg/scripts/buildsystems/vcpkg.cmake ^
-      -DVCPKG_INSTALLED_DIR=G:/WebRTC/build/vcpkg_installed
-cmake --build G:\WebRTC\build-ninja
+git clone https://github.com/IIIStillalive/WebRTC.git
+git clone https://github.com/microsoft/vcpkg.git
+set "VCPKG_ROOT=%CD%\vcpkg"
+call "%VCPKG_ROOT%\bootstrap-vcpkg.bat"
+cd WebRTC
 ```
 
-Helper scripts: `temp/configure.bat` and `temp/build.bat` (paths assume `G:\WebRTC` and `G:\VS`).
+### 3. 安装依赖、编译和运行测试
 
-`build-ninja/` is used instead of `build/` because the Visual Studio IDE owns and reconfigures
-`build/` with its own generator. `VCPKG_INSTALLED_DIR` reuses the packages already installed
-there. The executable is `G:\WebRTC\build-ninja\rtc_video_engine.exe`.
-
-## Run
+CMake 配置时，vcpkg 会读取项目清单并自动安装 `x64-windows` 依赖。首次配置需要下载和编译依赖。本示例使用仓库验证过的 MSVC + NMake 构建方式。
 
 ```bat
-cd G:\WebRTC\build-ninja
-rtc_video_engine.exe                                   :: test.mp4, interactive (ESC or close to quit)
-rtc_video_engine.exe test.mp4 shaders 120              :: display 120 frames, then exit
-rtc_video_engine.exe test.mp4 shaders 120 shot.ppm     :: also dump the framebuffer as PPM
+cmake -S . -B build-nmake -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug ^
+  "-DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" ^
+  -DVCPKG_TARGET_TRIPLET=x64-windows
+cmake --build build-nmake
+ctest --test-dir build-nmake --output-on-failure
 ```
 
-Arguments: `<video> <shader_dir> [frame_limit] [screenshot.ppm]`, then optional flags:
+如果你已用同一工具链安装好依赖，可在配置时加上 `"-DVCPKG_INSTALLED_DIR=C:/path/to/vcpkg_installed"` 和 `-DVCPKG_MANIFEST_INSTALL=OFF` 复用现有依赖。使用 Ninja 时，另选一个构建目录并将生成器改成 `-G Ninja`。如果同一目录曾用过其他生成器，请为本次配置使用新的目录。完整验证记录见 [Phase 5 报告](plan/phase5_report.md)。
 
-| Flag | Purpose |
-|---|---|
-| `--rtp=PORT` | receive H.264 over RTP on this UDP port instead of reading the file |
-| `--jitter-capacity=N` | jitter buffer capacity in packets (default 64) |
-| `--jitter-delay-ms=N` | jitter buffer playout delay in ms (default 30) |
-| `--unpaced` | push file packets without the media clock (queue-full / backpressure test) |
-| `--packet-capacity=N` | PacketQueue capacity (default 24) |
-| `--frame-capacity=N` | FrameQueue capacity (default 3) |
-| `--pause-after=N` | pause the clock when displayed frame N is reached (pause self-test) |
-| `--pause-ms=N` | pause duration in milliseconds |
-| `--idle-exit-ms=N` | RTP diagnostics: after the first displayed frame, stop when N ms pass without a datagram (0 = disabled) |
-
-Exit codes: `0` normal shutdown, `1` open/bind failure (including the port already being bound by
-another process), `2` a worker failed or the run displayed no frame. In RTP mode the UDP port is
-bound before the window is created, so a bind conflict fails fast instead of opening a window that
-can never receive video.
-
-RTP mode ignores `<video>` for input (the argument is still positional; `test.mp4` is fine) and
-expects in-band SPS/PPS; start the client before the sender so the first IDR is not missed.
+### 4. 先验证本地播放
 
 ```bat
-:: terminal 1
-rtc_video_engine.exe test.mp4 shaders 200 --rtp=5004
-:: terminal 2 (in-repo sender: H.264 MP4 -> RTP, paced)
-rtp_sender.exe test.mp4 127.0.0.1 5004
+cd build-nmake
+rtc_video_engine.exe test.mp4 shaders 30
 ```
 
-Sender fault injection (all optional): `--mtu=N` (default 1200), `--seq-start=N` (e.g. 65530
-for wrap), `--drop-every=N`, `--dup-every=N`, `--reorder-every=N`, `--unpaced`,
-`--pause-at-frame=N --pause-ms=N` (stop sending for N ms when media frame N is reached;
-pair the client with `--idle-exit-ms` only when you want an automatic stop).
+显示 30 帧后程序会退出。省略帧数或填 `0` 时，可按 Esc 或关闭窗口结束播放。第四个位置参数可指定 PPM 截图路径，例如 `rtc_video_engine.exe test.mp4 shaders 30 shot.ppm`。
 
-On a machine with `ffmpeg.exe`, the equivalent external sender is:
+## 完整示例：本机 RTP 收发与超时退出
+
+打开两个终端，都进入 `WebRTC\build-nmake`。先启动接收端，等日志出现 `RTP input` 后再启动发送端，以便收到开头的 SPS/PPS 和 IDR。UDP 使用单向数据报，这个示例通过地址和端口建立收发路径，无需握手。
+
+**终端 1 · 接收并播放**
 
 ```bat
-ffmpeg -re -i test.mp4 -an -c:v copy -f rtp rtp://127.0.0.1:5004
+rtc_video_engine.exe test.mp4 shaders 0 --rtp=5004 --jitter-delay-ms=30 --idle-exit-ms=5000
+echo Receiver exit code: %ERRORLEVEL%
 ```
 
-This environment has no `ffmpeg.exe`, so the in-repo sender is the executed path. The client
-does not parse SDP; it reads bare RTP from the bound port. FFmpeg's RTP H.264 muxer sends
-SPS/PPS in-band, which the decoder needs because no extradata is configured.
-
-`shaders/` and `test.mp4` are copied next to the executable at build time.
-
-Verification helpers:
+**终端 2 · 发送样片**
 
 ```bat
-probe_media.exe test.mp4                    :: codec, size, extradata, time base, duration
-dump_first_frame.exe test.mp4 decoded       :: -> decoded_y/u/v.pgm (decoded planes, no GPU)
-make_reschange_media.exe reschange.ts       :: 640x360 -> 1280x720 MPEG-TS clip (no ffmpeg.exe needed)
-rtp_sender.exe test.mp4 127.0.0.1 5004      :: H.264 RTP sender (see flags above)
+rtp_sender.exe test.mp4 127.0.0.1 5004 --mtu=1200
+echo Sender exit code: %ERRORLEVEL%
 ```
 
-Queue stress example (all queues full within a second, no deadlock):
-
-```bat
-rtc_video_engine.exe test.mp4 shaders 240 --unpaced --packet-capacity=4 --frame-capacity=2
+```mermaid
+flowchart TD
+    A["接收端绑定 UDP 5004"] --> B{"绑定成功？"}
+    B -->|否| C["报告绑定错误并退出"]
+    B -->|是| D["发送端读取 MP4 并向 127.0.0.1:5004 发送 H.264 RTP"]
+    D --> E["RTP 解析 → 乱序缓冲 → H.264 解包"]
+    E --> F["PacketQueue → FFmpeg 解码 → FrameQueue"]
+    F --> G["OpenGL 显示视频帧"]
+    G --> H{"已显示首帧且连续 5000 ms 无 UDP 数据报？"}
+    H -->|否| I["继续接收和渲染，等待发送结束或手动关闭"]
+    I --> H
+    H -->|是| J["关闭窗口，等待工作线程退出，打印统计"]
 ```
 
-## Layout
+| 设置 | 行为 |
+| --- | --- |
+| `--rtp=5004` | 接收端绑定 `0.0.0.0:5004`。RTP 模式从网络读取，位置参数中的 `test.mp4` 用作占位。 |
+| `127.0.0.1 5004` | 发送端目标是本机 UDP 5004。两台机器测试时，目标地址用接收机地址，并确保 UDP 端口可达。 |
+| `--mtu=1200` | 发送端将单个 RTP 数据报大小限制为 1200 字节，较大的 H.264 NAL 使用 FU-A 分片。 |
+| `--jitter-delay-ms=30` | 乱序缓冲的播放等待时间，单位为毫秒。用 `--jitter-capacity=N` 修改缓冲区容量，默认 64。 |
+| `--idle-exit-ms=5000` | 从首帧显示后开始判断空闲。连续约 5000 ms 未收到 UDP 数据报时退出。设为 `0` 可关闭自动退出。首帧前无包时，可用 Esc 或关闭窗口退出。 |
 
-```
-include/app/       rtc_client.hpp (Config, thread + queue ownership)
-include/common/    av_raii.hpp (FFmpeg RAII), video_types.hpp (Yuv420pView, ColorSpaceDesc),
-                   bounded_queue.hpp (PacketQueue/FrameQueue), playback_clock.hpp
-include/network/   udp_receiver.hpp, rtp_packet.hpp, h264_depacketizer.hpp, jitter_buffer.hpp
-include/codec/     video_decoder.hpp (streaming decode loop), static_frame_decoder.hpp (Phase 1 helper)
-include/renderer/  gl_renderer.hpp, shader.hpp
-src/               main.cpp (CLI) + app/ + network/ + codec/ + renderer/ implementations
-shaders/           video.vert, video.frag
-tools/             dump_first_frame.cpp, make_reschange_media.cpp, probe_media.cpp, rtp_sender.cpp
-tests/             CTest cases for jitter, H.264 depacketization and queue shutdown
-plan/              task_plan.md, notes.md, architecture.md, phase reports (design + phase tracking)
-assets/            test.mp4
-```
+正常发送时，发送端到达文件末尾后退出。若发送过程中无包的间隔先达到阈值，接收端也会退出。接收端达到空闲阈值时会打印 `no RTP packets for 5000 ms; stopping`，随后打印 `worker threads joined`、`frames_displayed` 和 RTP 统计。接收端退出码 `0` 表示正常结束，`1` 表示文件打开、UDP 绑定或窗口初始化失败，`2` 表示工作线程失败或整次运行未显示任何帧。
 
-## Tests and extension points
+一次 Windows 本机实测中，发送端和接收端均以 `0` 退出。接收端收到全部 12,093 个 RTP 包并显示 332 帧，在发送端退出约 5 秒后结束。
 
-```bat
-cmake --build G:\WebRTC\build-ninja
-ctest --test-dir G:\WebRTC\build-ninja --output-on-failure
-```
+### 常用诊断
 
-`BUILD_TESTING` is enabled by default. The tests use synthetic H.264 payloads and
-run without a window or live UDP traffic.
+- **模拟发送暂停**：给发送端追加 `--pause-at-frame=100 --pause-ms=7000`，对比 5000 ms 空闲退出和禁用空闲退出时的行为。
+- **模拟包异常**：发送端支持 `--drop-every=N`、`--dup-every=N`、`--reorder-every=N` 和 `--seq-start=N`。接收端会报告丢包、重复包和乱序包计数，以及需要等待 IDR 的次数。
+- **检查队列压力**：运行 `rtc_video_engine.exe test.mp4 shaders 120 --unpaced --packet-capacity=4 --frame-capacity=2`。默认压缩包队列容量为 24，解码帧队列容量为 3。
+- **检查媒体和解码**：`probe_media.exe test.mp4` 打印媒体信息，`dump_first_frame.exe test.mp4 decoded` 导出 Y/U/V 三个 PGM 平面，`make_reschange_media.exe reschange.ts` 生成分辨率切换测试片段。
 
-- `RtcClient::Config::request_keyframe` receives the media SSRC on the RTP
-  worker when an established stream enters IDR recovery. An RTCP implementation
-  can use it to send PLI/FIR.
-- `decoder_factory` creates a `VideoDecoderBackend` on the decoder worker.
-  The default backend is FFmpeg. Custom backends deliver the same owned
-  `VideoFrame` representation to the existing rendering pipeline.
-- `audio_track` reserves RTP audio metadata. `sender_clock` reserves an
-  RTP timestamp-to-sender-time mapping for a future RTCP Sender Report consumer.
+## 当前限制与扩展
 
-The UDP receive buffer is reused, so the jitter buffer copies payload bytes into
-owned storage. A fused jitter buffer and depacketizer could avoid that copy by
-retaining owned datagrams and passing payload views. H.264 framing still needs
-Annex B start codes and FU-A reconstruction. The completed AU is moved across
-the packet queue, then copied into FFmpeg's padded packet storage. With compatible
-reference-counted, padded storage that decoder-boundary copy could also be avoided.
-Decoded frames are moved through the frame queue. Format conversion, OpenGL
-texture upload and the fallback scratch copy for unsupported plane strides are
-separate from RTP buffering.
+RTP 输入需要带内 SPS/PPS，丢包后可能要等下一个可解码的 IDR。当前接收端固定使用首个流的 SSRC 和 payload type，发送端重启和初次接包恰逢序号回绕还有已知限制。RTP 停止时 FFmpeg 中尚未输出的末尾帧可能缺失，日志里的播放漂移也只以媒体时间轴为基准。
 
-## Known limitations
-
-- The built-in client has no RTCP transport or signaling. After loss that
-  triggers recovery, it drops slice-bearing AUs until the next usable IDR.
-- The depacketizer requires SPS/PPS to have been forwarded before an IDR ends resync; a stream that
-  sends an IDR with neither parameter set in-band nor earlier cannot recover. The in-repo sender and
-  FFmpeg's RTP muxer both send them in-band.
-- On a decode error the decoder drops the packet/frame and continues; only a persistent failure stops
-  the thread, and `run()` then returns 2. The error path does not request an IDR yet.
-- Playback drift is measured on the media timeline; there is no shared sender clock, so the numbers
-  are not a true end-to-end latency measurement. A sender pause shows up as positive drift because
-  media timestamps do not advance during it.
-- Render timing depends on the compositor: under RDP or when the window is occluded,
-  `glfwSwapBuffers` can stall and the reported video FPS drops even though receive/decode are fine.
-  The clean local runs used for the numbers above are ~35 FPS.
-- No audio, SDP/RTCP, NAT traversal or WebRTC interoperability.
-- Color matrix/chroma location are still configured for BT.709 instead of read from stream metadata.
-- Negative `linesize` (vertically flipped frames) is not handled; such planes are skipped
-  rather than read out of bounds.
-- A sender restart is not handled: a changed SSRC or payload type is dropped as foreign, and a reset
-  sequence number with the same SSRC is treated as an ancient duplicate by the jitter buffer. A pause
-  that keeps the sequence continuous resumes correctly.
-- At startup, if the first RTP sequence is already past wrap (for example 0),
-  an earlier pre-wrap packet arriving afterward (for example 65535) cannot be
-  ordered before it. Forward wrap after a pre-wrap first packet is covered by CTest.
-- RTP shutdown does not flush the decoder, so frames still buffered inside FFmpeg at the last packet
-  are not displayed (for example 332 of the sender's 340 frames in the pause test).
+`RtcClient::Config` 提供关键帧请求回调和解码器工厂，预留音频轨道和发送端时钟接口。后续实现及验收条件见 [TASK.md](TASK.md)。线程所有权、缓冲区和阶段验证详见 [架构说明](plan/architecture.md) 与 [阶段报告](plan/phase5_report.md)。
