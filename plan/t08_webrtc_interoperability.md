@@ -43,3 +43,5 @@ cmake --build build-ninja/t08-upstream --target datachannel-media-receiver
 ```
 
 源码固定为 `6b1e2e620f1e37f0eafeee702eaea0043cb305fd`。上游源码、构建产物和实验依赖位于 Git 忽略的构建目录。
+
+MSVC 14.52 x64、CMake 4.4、OpenSSL 3.0.12 下，Release 构建退出码为 0，生成 `build-ninja/t08-upstream/examples/media-receiver/media-receiver.exe`。本机日志为 `temp/t08-build-retry.log`。
