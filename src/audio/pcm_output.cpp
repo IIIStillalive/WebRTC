@@ -22,6 +22,8 @@ struct PcmOutput::Device {
         std::array<std::int16_t, network::kMaxPcmuSamples> samples;
         WAVEHDR header{};
         std::size_t sample_count = 0;
+        std::uint64_t first_sample = 0;
+        std::uint32_t rtp_timestamp = 0;
         int peak = 0;
         bool pending = false;
     };
@@ -39,6 +41,10 @@ struct PcmOutput::Device {
 
     HWAVEOUT handle = nullptr;
     std::array<Buffer, 6> buffers{};
+    std::uint64_t submitted_samples = 0;
+    UINT cursor_unit = 0;
+    std::uint32_t raw_position = 0;
+    std::uint64_t extended_position = 0;
 #endif
 };
 
@@ -96,7 +102,8 @@ bool PcmOutput::open(std::string& error) {
 #endif
 }
 
-PcmOutput::Result PcmOutput::write(std::span<const std::int16_t> samples, bool muted,
+PcmOutput::Result PcmOutput::write(std::span<const std::int16_t> samples,
+                                   std::uint32_t rtp_timestamp, bool muted,
                                    std::string& error) {
 #ifdef _WIN32
     if (!device_ || samples.empty() || samples.size() > network::kMaxPcmuSamples) {
@@ -110,6 +117,8 @@ PcmOutput::Result PcmOutput::write(std::span<const std::int16_t> samples, bool m
         return Result::Full;
     }
     slot->sample_count = samples.size();
+    slot->first_sample = device_->submitted_samples;
+    slot->rtp_timestamp = rtp_timestamp;
     slot->peak = 0;
     if (muted) {
         std::fill_n(slot->samples.begin(), samples.size(), std::int16_t{0});
@@ -126,16 +135,63 @@ PcmOutput::Result PcmOutput::write(std::span<const std::int16_t> samples, bool m
         return Result::Error;
     }
     slot->pending = true;
+    device_->submitted_samples += samples.size();
     return Result::Queued;
 #else
     static_cast<void>(samples);
+    static_cast<void>(rtp_timestamp);
     static_cast<void>(muted);
     error = "PCM audio playback requires Windows WaveOut";
     return Result::Error;
 #endif
 }
 
-bool PcmOutput::close(std::string& error) {
+std::optional<std::uint32_t> PcmOutput::playback_timestamp() {
+#ifdef _WIN32
+    if (!device_ || device_->submitted_samples == 0) {
+        return std::nullopt;
+    }
+    MMTIME position{};
+    position.wType = TIME_SAMPLES;
+    if (waveOutGetPosition(device_->handle, &position, sizeof(position)) != MMSYSERR_NOERROR) {
+        return std::nullopt;
+    }
+    std::uint32_t raw = 0;
+    switch (position.wType) {
+        case TIME_SAMPLES: raw = position.u.sample; break;
+        case TIME_BYTES: raw = position.u.cb; break;
+        case TIME_MS: raw = position.u.ms; break;
+        default: return std::nullopt;
+    }
+    if (device_->cursor_unit == 0) {
+        device_->cursor_unit = position.wType;
+        device_->raw_position = raw;
+        device_->extended_position = raw;
+    }
+    if (device_->cursor_unit != position.wType) {
+        return std::nullopt;
+    }
+    const auto change = static_cast<std::int32_t>(raw - device_->raw_position);
+    if (change >= 0) {
+        device_->raw_position = raw;
+        device_->extended_position += static_cast<std::uint32_t>(change);
+    }
+    auto cursor = device_->extended_position;
+    if (position.wType == TIME_BYTES) {
+        cursor /= sizeof(std::int16_t);
+    } else if (position.wType == TIME_MS) {
+        cursor *= network::kPcmuSampleRate / 1000;
+    }
+    for (const auto& buffer : device_->buffers) {
+        if (cursor >= buffer.first_sample && cursor - buffer.first_sample < buffer.sample_count) {
+            return buffer.rtp_timestamp + static_cast<std::uint32_t>(cursor - buffer.first_sample);
+        }
+    }
+#endif
+    return std::nullopt;
+}
+
+bool PcmOutput::reset(std::string& error) {
 #ifdef _WIN32
     if (!device_) {
         return true;
@@ -151,6 +207,25 @@ bool PcmOutput::close(std::string& error) {
             ++stats_.cancelled_blocks;
             buffer.pending = false;
         }
+        buffer.sample_count = 0;
+    }
+    device_->submitted_samples = 0;
+    device_->cursor_unit = 0;
+#else
+    static_cast<void>(error);
+#endif
+    return true;
+}
+
+bool PcmOutput::close(std::string& error) {
+#ifdef _WIN32
+    if (!device_) {
+        return true;
+    }
+    if (!reset(error)) {
+        return false;
+    }
+    for (auto& buffer : device_->buffers) {
         if ((buffer.header.dwFlags & WHDR_PREPARED) != 0) {
             const auto unprepare = waveOutUnprepareHeader(device_->handle, &buffer.header,
                                                          sizeof(buffer.header));

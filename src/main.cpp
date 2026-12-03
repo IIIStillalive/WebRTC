@@ -14,6 +14,7 @@
 //   --measure-latency         log sender-to-display estimates when clocks are synchronized
 //   --audio-ssrc=N            enable PCMU/8000 mono RTP on this SSRC
 //   --mute-audio              play zero PCM while keeping the audio device active
+//   --av-sync=MS              use the audio playback clock and this audio prebuffer
 //   --unpaced                 push packets without the media clock (queue stress)
 //   --pause-after=N           self-test: pause at displayed frame N
 //   --pause-ms=N              self-test: pause duration in milliseconds
@@ -109,6 +110,15 @@ int main(int argc, char** argv) {
                 ssrc, rtc::network::kPcmuPayloadType, rtc::network::kPcmuSampleRate};
         } else if (arg == "--mute-audio") {
             config.mute_audio = true;
+        } else if (arg.rfind("--av-sync=", 0) == 0) {
+            const auto* end = arg.data() + arg.size();
+            const auto parsed = std::from_chars(arg.data() + std::strlen("--av-sync="),
+                                                end, config.av_sync_delay_ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                config.av_sync_delay_ms < 1 || config.av_sync_delay_ms > 1500) {
+                std::fprintf(stderr, "[app] --av-sync requires 1..1500 ms of audio prebuffer\n");
+                return EXIT_FAILURE;
+            }
         } else if (arg.rfind("--pause-after=", 0) == 0) {
             config.pause_after_frame = std::atoi(arg.c_str() + std::strlen("--pause-after="));
         } else if (arg.rfind("--pause-ms=", 0) == 0) {
@@ -141,6 +151,10 @@ int main(int argc, char** argv) {
     }
     if ((config.audio_track && config.rtp_port <= 0) || (config.mute_audio && !config.audio_track)) {
         std::fprintf(stderr, "[app] --audio-ssrc requires --rtp, and --mute-audio requires --audio-ssrc\n");
+        return EXIT_FAILURE;
+    }
+    if (config.av_sync_delay_ms != 0 && (!config.audio_track || config.rtcp_sr_port == 0)) {
+        std::fprintf(stderr, "[app] --av-sync requires --audio-ssrc and --rtcp-sr-port\n");
         return EXIT_FAILURE;
     }
 

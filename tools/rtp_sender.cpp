@@ -18,6 +18,7 @@
 //   --pause-ms=N         sender pause length in milliseconds
 //   --rtcp-listen=PORT   send synthetic video and listen for keyframe feedback
 //   --rtcp-sr-port=PORT  send periodic SR+SDES to this port on the RTP destination host
+//   --sync-start-ms=N    shared Unix start time for the synthetic A/V marker test
 //   --drop-at-frame=N    omit one synthetic access unit (1-based)
 //
 // The equivalent FFmpeg command on a machine that has ffmpeg.exe:
@@ -78,6 +79,7 @@ struct Options {
     int pause_ms = 0;
     int rtcp_port = 0;
     int rtcp_sr_port = 0;
+    std::int64_t sync_start_ms = 0;
     int drop_at_frame = 0;
 };
 
@@ -141,6 +143,17 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
                     *error = "invalid RTCP SR destination port";
                     return false;
                 }
+            } else if (argument.rfind("--sync-start-ms=", 0) == 0) {
+                const auto value = std::string_view(argument).substr(std::strlen("--sync-start-ms="));
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, options->sync_start_ms);
+                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                    options->sync_start_ms < now || options->sync_start_ms - now > 60'000) {
+                    *error = "sync start must be a Unix millisecond time in the next minute";
+                    return false;
+                }
             } else if (argument.rfind("--rtcp-listen=", 0) == 0 ||
                        argument.rfind("--drop-at-frame=", 0) == 0) {
                 const bool listen = argument.rfind("--rtcp-listen=", 0) == 0;
@@ -190,6 +203,10 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
     if (options->rtcp_sr_port != 0 &&
         (!options->paced || options->rtcp_sr_port == options->port)) {
         *error = "RTCP SR requires paced input and a port distinct from RTP";
+        return false;
+    }
+    if (options->sync_start_ms != 0 && (options->rtcp_port == 0 || options->rtcp_sr_port == 0)) {
+        *error = "--sync-start-ms requires synthetic video and an RTCP SR destination";
         return false;
     }
     return true;
@@ -446,6 +463,11 @@ public:
             pacing_started_ = true;
             first_timestamp90_ = timestamp90;
             start_wall_us_ = now_us();
+            if (options_.sync_start_ms != 0) {
+                const auto unix_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                start_wall_us_ += options_.sync_start_ms * 1000 - unix_us;
+            }
         }
         const std::int64_t media_us =
             static_cast<std::int64_t>(static_cast<std::uint32_t>(timestamp90 - first_timestamp90_)) *
@@ -486,7 +508,8 @@ public:
                                                   static_cast<std::uint32_t>(sent_),
                                                   static_cast<std::uint32_t>(bytes_ - 12 * sent_)});
         // One SDES chunk with one CNAME, followed by END and alignment zeros.
-        const std::string cname = "rtp-sender-" + std::to_string(ssrc_);
+        const std::string cname = options_.sync_start_ms != 0
+            ? "av-sync-demo" : "rtp-sender-" + std::to_string(ssrc_);
         const auto sdes_size = (11 + cname.size() + 3) / 4 * 4;
         std::vector<std::uint8_t> compound(report.begin(), report.end());
         compound.resize(report.size() + sdes_size);
@@ -728,6 +751,9 @@ bool run_feedback_demo(const Options& options, std::string& error) {
             if (!sender.send_report_if_due(&error)) {
                 return false;
             }
+            if (options.sync_start_ms != 0 && packet->pts % 30 == 0) {
+                std::printf("[sync-marker] video flash rtp_ts=%u\n", static_cast<unsigned>(timestamp));
+            }
             if (drop) {
                 std::printf("[sender] injected loss at frame %d\n", options.drop_at_frame);
             } else if (requested_idr && idr) {
@@ -785,8 +811,11 @@ bool run_feedback_demo(const Options& options, std::string& error) {
             return false;
         }
         for (int y = 0; y < frame->height; ++y) {
+            const int luma = options.sync_start_ms != 0
+                ? (i % 30 < 3 ? 224 : 32)
+                : 32 + (y + 2 * i) % 180;
             std::fill_n(frame->data[0] + y * frame->linesize[0], frame->width,
-                        static_cast<std::uint8_t>(32 + (y + 2 * i) % 180));
+                        static_cast<std::uint8_t>(luma));
         }
         for (int y = 0; y < frame->height / 2; ++y) {
             std::fill_n(frame->data[1] + y * frame->linesize[1], frame->width, std::uint8_t{128});

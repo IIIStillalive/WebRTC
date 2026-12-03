@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <limits>
@@ -157,6 +158,12 @@ bool RtcClient::open_rtp(int port, std::string* error) {
         (config_.audio_track->payload_type != network::kPcmuPayloadType ||
          config_.audio_track->clock_rate_hz != network::kPcmuSampleRate)) {
         *error = "audio track requires PCMU/8000 (RTP payload type 0)";
+        return false;
+    }
+    if (config_.av_sync_delay_ms != 0 &&
+        (config_.av_sync_delay_ms < 1 || config_.av_sync_delay_ms > 1500 ||
+         !config_.audio_track || config_.rtcp_sr_port == 0)) {
+        *error = "A/V sync requires audio, Sender Reports and 1..1500 ms of audio prebuffer";
         return false;
     }
 
@@ -355,6 +362,27 @@ void RtcClient::record_rtp_latency(const VideoFrame& frame) {
                 static_cast<long long>(display_epoch.count()));
 }
 
+std::optional<VideoSyncDecision> RtcClient::av_sync_decision(
+    const VideoFrame& frame, std::int64_t now_us, bool newer_frame) {
+    if (config_.av_sync_delay_ms == 0 || frame.pts() < 0 ||
+        frame.pts() > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    std::lock_guard lock(sender_clock_mutex_);
+    if (!audio_playhead_ || frame.stream_generation() != sender_clock_generation_ ||
+        last_sr_arrival_us_ == 0 || now_us - last_sr_arrival_us_ > 3'000'000) {
+        return std::nullopt;
+    }
+    const auto sender_time = sender_clock_.map(static_cast<std::uint32_t>(frame.pts()));
+    if (!sender_time) {
+        return std::nullopt;
+    }
+    const auto sender_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        sender_time->time_since_epoch()).count();
+    return schedule_video(sender_us, audio_playhead_, std::max(now_us, audio_playhead_->observed_at_us),
+                          newer_frame);
+}
+
 void RtcClient::print_summary() const {
     if (rtp_mode_) {
         std::printf("[stats] rtp received=%llu delivered=%llu lost=%llu duplicates=%llu "
@@ -384,6 +412,13 @@ void RtcClient::print_summary() const {
                         static_cast<unsigned long long>(latency_samples_),
                         latency_sum_ms_ / latency_samples_);
         }
+    }
+    if (config_.av_sync_delay_ms != 0) {
+        std::printf("[avsync] frames=%llu dropped=%llu mean_abs_ms=%.3f max_abs_ms=%.3f\n",
+                    static_cast<unsigned long long>(av_sync_frames_),
+                    static_cast<unsigned long long>(av_sync_drops_),
+                    av_sync_frames_ > 0 ? av_sync_skew_sum_us_ / (1000.0 * av_sync_frames_) : 0.0,
+                    av_sync_max_skew_us_ / 1000.0);
     }
     std::printf(
         "[stats] packets=%llu frames_decoded=%llu frames_displayed=%llu "
@@ -474,6 +509,8 @@ int RtcClient::run() {
     VideoFrame pending;
     std::uint64_t anchored_generation = 0;
     std::uint64_t displayed_generation = 0;
+    bool av_locked = false;
+    std::int64_t last_sync_log_us = 0;
     std::uint64_t displayed = 0;
     std::uint64_t window_displayed = 0;
     bool first_frame_reported = false;
@@ -548,8 +585,29 @@ int RtcClient::run() {
                 }
             }
 
-            const std::int64_t due = clock_.due_wall_us(pending.pts_us());
             const std::int64_t now = PlaybackClock::now_us();
+            const auto sync = av_sync_decision(
+                pending, now, config_.av_sync_delay_ms > 0 && frame_queue_->size() > 0);
+            if (sync.has_value() != av_locked) {
+                av_locked = sync.has_value();
+                std::printf("[avsync] %s steady_us=%lld\n", av_locked ? "locked" : "video clock fallback",
+                            static_cast<long long>(now));
+                if (!av_locked) {
+                    clock_.reanchor(pending.pts_us());
+                }
+            }
+            if (sync && sync->action == VideoSyncAction::Drop) {
+                VideoFrame latest;
+                std::size_t skipped = 0;
+                if (frame_queue_->try_pop_latest(latest, &skipped)) {
+                    av_sync_drops_ += skipped + 1;
+                    pending = std::move(latest);
+                    continue;
+                }
+            }
+            const std::int64_t due = sync
+                ? now + (sync->action == VideoSyncAction::Wait ? sync->skew_us : 0)
+                : clock_.due_wall_us(pending.pts_us());
 
             if (now >= due) {
                 const std::int64_t lateness_us = now - due;
@@ -562,7 +620,7 @@ int RtcClient::run() {
                 // The media schedule is far behind wall time (sender pause,
                 // long render stall, accumulated backlog). Jump to the newest
                 // queued frame and re-anchor so presentation resumes now.
-                if (rtp_mode_ && now - due > kDiscontinuityThresholdUs) {
+                if (!sync && rtp_mode_ && now - due > kDiscontinuityThresholdUs) {
                     const double late_s =
                         static_cast<double>(now - due) / 1'000'000.0;
                     VideoFrame latest;
@@ -580,7 +638,7 @@ int RtcClient::run() {
                                 "clock re-anchored\n",
                                 late_s, static_cast<long long>(pending.pts_us()));
                     // Presentation continues immediately below.
-                } else if (rtp_mode_ && displayed > 0 &&
+                } else if (!sync && rtp_mode_ && displayed > 0 &&
                            now - due > kRenderStallThresholdUs) {
                     // Mild lag: showing the oldest queued frame would only add
                     // latency. Jump to the newest frame instead.
@@ -644,6 +702,19 @@ int RtcClient::run() {
                 last_display_wall_us_.store(display_wall, std::memory_order_relaxed);
                 renderer_.draw();
                 glfwSwapBuffers(window_);
+                if (sync) {
+                    const auto shown_at = PlaybackClock::now_us();
+                    const auto skew_us = sync->skew_us - (shown_at - now);
+                    const auto magnitude = std::abs(skew_us);
+                    ++av_sync_frames_;
+                    av_sync_skew_sum_us_ += magnitude;
+                    av_sync_max_skew_us_ = std::max(av_sync_max_skew_us_, magnitude);
+                    if (shown_at - last_sync_log_us >= 1'000'000) {
+                        std::printf("[avsync] skew_ms=%+.3f video_rtp=%lld\n", skew_us / 1000.0,
+                                    static_cast<long long>(pending.pts()));
+                        last_sync_log_us = shown_at;
+                    }
+                }
                 if (rtp_mode_) {
                     record_rtp_latency(pending);
                 }

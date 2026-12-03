@@ -59,4 +59,9 @@ std::optional<PcmuBlock> RtpPcmuTrack::pop_due(std::int64_t now_us) {
     return block;
 }
 
+void RtpPcmuTrack::reset_stream() {
+    jitter_.reset_stream();
+    next_timestamp_.reset();
+}
+
 }  // namespace rtc::network

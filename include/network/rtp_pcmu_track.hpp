@@ -40,6 +40,7 @@ public:
     void push(const RtpHeader& header, std::span<const std::uint8_t> payload,
               std::int64_t arrival_us);
     std::optional<PcmuBlock> pop_due(std::int64_t now_us);
+    void reset_stream();
     const PcmuStats& stats() const noexcept { return stats_; }
     const JitterStats& jitter_stats() const noexcept { return jitter_.stats(); }
 

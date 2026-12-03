@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -24,7 +25,10 @@ public:
     PcmOutput& operator=(const PcmOutput&) = delete;
 
     bool open(std::string& error);
-    Result write(std::span<const std::int16_t> samples, bool muted, std::string& error);
+    Result write(std::span<const std::int16_t> samples, std::uint32_t rtp_timestamp,
+                 bool muted, std::string& error);
+    std::optional<std::uint32_t> playback_timestamp();
+    bool reset(std::string& error);
     bool close(std::string& error);
     const OutputStats& stats() const noexcept { return stats_; }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/av_raii.hpp"
+#include "common/av_sync.hpp"
 #include "common/bounded_queue.hpp"
 #include "common/encoded_packet.hpp"
 #include "common/playback_clock.hpp"
@@ -92,6 +93,7 @@ public:
         DecoderFactory decoder_factory;
         std::optional<AudioTrack> audio_track;
         bool mute_audio = false;
+        int av_sync_delay_ms = 0;  // Audio prebuffer with SR-based A/V sync, 0 = off.
         SenderClock sender_clock;
     };
 
@@ -132,6 +134,8 @@ private:
     std::string error_string() const;
     void capture_screenshot(const std::string& path) const;
     void record_rtp_latency(const VideoFrame& frame);
+    std::optional<VideoSyncDecision> av_sync_decision(const VideoFrame& frame,
+                                                     std::int64_t now_us, bool newer_frame);
     void print_summary() const;
 
     Config config_;
@@ -191,6 +195,11 @@ private:
     std::optional<std::uint32_t> sender_clock_ssrc_;
     std::uint64_t sender_clock_generation_ = 0;
     std::int64_t last_sr_arrival_us_ = 0;
+    std::optional<AudioPlayhead> audio_playhead_;  // Protected by sender_clock_mutex_.
+    std::uint64_t av_sync_frames_ = 0;
+    std::uint64_t av_sync_drops_ = 0;
+    std::int64_t av_sync_skew_sum_us_ = 0;
+    std::int64_t av_sync_max_skew_us_ = 0;
     std::int64_t last_latency_attempt_us_ = 0;  // Render thread only.
     std::uint64_t latency_samples_ = 0;
     double latency_sum_ms_ = 0.0;

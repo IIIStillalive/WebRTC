@@ -10,6 +10,7 @@
 #include "network/rtp_source.hpp"
 #include "network/udp_receiver.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -121,9 +122,21 @@ void RtcClient::rtp_loop(std::stop_token token) {
     audio::PcmOutput audio_output;
     std::uint64_t audio_backpressure = 0;
     std::uint64_t audio_route_drops = 0;
+    std::uint64_t audio_pause_packets = 0;
+    const bool sync_audio = config_.av_sync_delay_ms > 0;
+    bool audio_paused = false;
+    network::RtpSenderClock audio_sr_clock(network::kPcmuSampleRate);
+    std::int64_t audio_sr_arrival_us = 0;
+    std::optional<std::uint32_t> latest_audio_timestamp;
+    std::optional<std::uint32_t> last_audio_cursor;
+    std::int64_t audio_cursor_poll_us = 0;
     if (config_.audio_track) {
-        audio_track.emplace(config_.audio_track->ssrc, config_.jitter_capacity,
-                            static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
+        const int delay_ms = std::max(config_.jitter_delay_ms, config_.av_sync_delay_ms);
+        const auto capacity = sync_audio
+            ? std::max(config_.jitter_capacity, static_cast<std::size_t>((delay_ms + 9) / 10 + 8))
+            : config_.jitter_capacity;
+        audio_track.emplace(config_.audio_track->ssrc, capacity,
+                            static_cast<std::int64_t>(delay_ms) * 1000);
         if (!audio_output.open(error)) {
             set_error(error);
             std::fprintf(stderr, "[audio] %s\n", error.c_str());
@@ -159,6 +172,24 @@ void RtcClient::rtp_loop(std::stop_token token) {
     std::uint64_t rate_last_received = 0;
 
     while (!token.stop_requested() && !packet_queue_->closed() && !socket_failed) {
+        const bool paused = sync_audio && clock_.paused();
+        if (paused != audio_paused) {
+            audio_paused = paused;
+            if (paused) {
+                if (!audio_output.reset(error)) {
+                    set_error(error);
+                    std::fprintf(stderr, "[audio] %s\n", error.c_str());
+                    break;
+                }
+                audio_track->reset_stream();
+                pending_audio.reset();
+                last_audio_cursor.reset();
+                std::lock_guard lock(sender_clock_mutex_);
+                audio_playhead_.reset();
+            }
+            std::printf("[avsync] audio %s steady_us=%lld\n", paused ? "paused" : "resumed",
+                        static_cast<long long>(PlaybackClock::now_us()));
+        }
         // Receive a batch. The first call waits 5 ms so a stop request is
         // observed promptly; further calls only drain what is already queued.
         for (int i = 0; i < 64; ++i) {
@@ -190,7 +221,12 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 using Route = network::RtpPcmuTrack::Route;
                 const auto route = audio_track->route(header);
                 if (route == Route::Audio) {
-                    audio_track->push(header, payload, arrival_us);
+                    latest_audio_timestamp = header.timestamp;
+                    if (audio_paused) {
+                        ++audio_pause_packets;
+                    } else {
+                        audio_track->push(header, payload, arrival_us);
+                    }
                     continue;
                 }
                 if (route == Route::Ignore) {
@@ -254,11 +290,25 @@ void RtcClient::rtp_loop(std::stop_token token) {
             if (result == network::ReceiveResult::Timeout) {
                 break;
             }
+            const auto control = std::span(control_datagram).first(size);
+            if (sync_audio && latest_audio_timestamp) {
+                const auto audio_report = network::parse_sender_report(control, config_.audio_track->ssrc);
+                if (audio_report) {
+                    const auto delta = static_cast<std::int32_t>(
+                        audio_report->rtp_timestamp - *latest_audio_timestamp);
+                    if (delta >= -network::kPcmuSampleRate && delta <= network::kPcmuSampleRate &&
+                        audio_sr_clock.update(*audio_report, std::chrono::system_clock::now())) {
+                        audio_sr_arrival_us = PlaybackClock::now_us();
+                        std::printf("[rtcp] accepted audio SR ssrc=%08x rtp_ts=%u\n",
+                                    static_cast<unsigned>(audio_report->ssrc),
+                                    static_cast<unsigned>(audio_report->rtp_timestamp));
+                    }
+                }
+            }
             if (!active_ssrc) {
                 continue;
             }
-            const auto report = network::parse_sender_report(
-                std::span(control_datagram).first(size), *active_ssrc);
+            const auto report = network::parse_sender_report(control, *active_ssrc);
             if (!report) {
                 continue;
             }
@@ -292,7 +342,8 @@ void RtcClient::rtp_loop(std::stop_token token) {
                     break;
                 }
             }
-            const auto result = audio_output.write(pending_audio->samples, config_.mute_audio, error);
+            const auto result = audio_output.write(pending_audio->samples, pending_audio->rtp_timestamp,
+                                                   config_.mute_audio, error);
             if (result == audio::PcmOutput::Result::Error) {
                 set_error(error);
                 std::fprintf(stderr, "[audio] %s\n", error.c_str());
@@ -307,6 +358,25 @@ void RtcClient::rtp_loop(std::stop_token token) {
         }
         if (socket_failed) {
             break;
+        }
+        if (sync_audio && !audio_paused && now_us - audio_cursor_poll_us >= 10'000) {
+            audio_cursor_poll_us = now_us;
+            const auto cursor = audio_output.playback_timestamp();
+            const bool fresh = audio_sr_arrival_us != 0 && now_us - audio_sr_arrival_us <= 3'000'000;
+            if (!cursor || !fresh) {
+                last_audio_cursor.reset();
+                std::lock_guard lock(sender_clock_mutex_);
+                audio_playhead_.reset();
+            } else if (cursor != last_audio_cursor) {
+                last_audio_cursor = cursor;
+                const auto sender_time = audio_sr_clock.map(*cursor);
+                if (sender_time) {
+                    const auto sender_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        sender_time->time_since_epoch()).count();
+                    std::lock_guard lock(sender_clock_mutex_);
+                    audio_playhead_ = AudioPlayhead{sender_us, PlaybackClock::now_us()};
+                }
+            }
         }
         network::BufferedPacket buffered;
         while (jitter.pop_due(now_us, &buffered)) {
@@ -432,7 +502,8 @@ void RtcClient::rtp_loop(std::stop_token token) {
         std::printf("[audio] packets=%llu decoded_blocks=%llu decoded_samples=%llu "
                     "lost=%llu duplicates=%llu reordered=%llu overflow=%llu "
                     "timestamp_discontinuities=%llu gap_samples=%llu invalid_payloads=%llu "
-                    "route_drops=%llu backpressure=%llu completed_blocks=%llu completed_samples=%llu "
+                    "route_drops=%llu backpressure=%llu pause_packets=%llu "
+                    "completed_blocks=%llu completed_samples=%llu "
                     "cancelled_blocks=%llu played_pcm_peak=%d\n",
                     static_cast<unsigned long long>(network_stats.received),
                     static_cast<unsigned long long>(decode.decoded_blocks),
@@ -446,6 +517,7 @@ void RtcClient::rtp_loop(std::stop_token token) {
                     static_cast<unsigned long long>(decode.invalid_payloads),
                     static_cast<unsigned long long>(audio_route_drops),
                     static_cast<unsigned long long>(audio_backpressure),
+                    static_cast<unsigned long long>(audio_pause_packets),
                     static_cast<unsigned long long>(output.completed_blocks),
                     static_cast<unsigned long long>(output.completed_samples),
                     static_cast<unsigned long long>(output.cancelled_blocks), output.completed_peak);
