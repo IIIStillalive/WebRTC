@@ -3,6 +3,7 @@
 #include "codec/video_decoder.hpp"
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
+#include "network/rtcp_feedback.hpp"
 #include "network/rtp_packet.hpp"
 #include "network/rtp_source.hpp"
 #include "network/udp_receiver.hpp"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -114,6 +116,8 @@ void RtcClient::rtp_loop(std::stop_token token) {
                                  static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
     network::H264Depacketizer depacketizer;
     network::RtpSource source;
+    network::KeyframeFeedbackLimiter feedback_limiter;
+    std::optional<std::uint32_t> awaiting_idr_ssrc;
     network::BufferedPacket held;
     std::int64_t held_arrival_us = 0;
     std::uint64_t generation = 0;
@@ -174,6 +178,7 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 frame_queue_->discard_pending();
                 jitter.reset_stream();
                 depacketizer.reset(false);
+                awaiting_idr_ssrc.reset();
                 jitter.push(held.header, held.payload.data(), held.payload.size(), held_arrival_us);
                 std::printf("[rtp] sender restart: generation=%llu ssrc=%08x first_seq=%u "
                             "jitter_discarded=%zu\n",
@@ -197,6 +202,9 @@ void RtcClient::rtp_loop(std::stop_token token) {
             if (!waiting_before && depacketizer.waiting_for_keyframe()) {
                 std::printf("[rtp] loss detected at seq %u; waiting for IDR\n",
                             static_cast<unsigned>(buffered.header.sequence));
+                if (config_.rtcp_feedback_port != 0) {
+                    awaiting_idr_ssrc = buffered.header.ssrc;
+                }
                 if (config_.request_keyframe) {
                     try {
                         config_.request_keyframe(buffered.header.ssrc);
@@ -210,9 +218,6 @@ void RtcClient::rtp_loop(std::stop_token token) {
                         break;
                     }
                 }
-            } else if (waiting_before && !depacketizer.waiting_for_keyframe()) {
-                std::printf("[rtp] IDR received at seq %u; resuming\n",
-                            static_cast<unsigned>(buffered.header.sequence));
             }
             if (!delivered) {
                 continue;
@@ -245,6 +250,11 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 }
             }
             if (pushed) {
+                if (access_unit.keyframe && waiting_before) {
+                    awaiting_idr_ssrc.reset();
+                    std::printf("[rtp] IDR received at seq %u; resuming\n",
+                                static_cast<unsigned>(buffered.header.sequence));
+                }
                 packets_read_.fetch_add(1, std::memory_order_relaxed);
                 const std::size_t depth = packet_queue_->size();
                 if (depth > packet_queue_max_.load(std::memory_order_relaxed)) {
@@ -252,6 +262,22 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 }
             } else {
                 ++queue_drops;
+                if (access_unit.keyframe && awaiting_idr_ssrc) {
+                    depacketizer.reset(false);
+                }
+            }
+        }
+
+        if (awaiting_idr_ssrc && !token.stop_requested() && !socket_failed &&
+            feedback_limiter.allow(PlaybackClock::now_us())) {
+            const auto feedback = network::encode_keyframe_feedback(
+                {network::FeedbackKind::Pli, config_.rtcp_feedback_ssrc, *awaiting_idr_ssrc});
+            if (receiver.send_to(config_.rtcp_feedback_host, config_.rtcp_feedback_port,
+                                 feedback, error)) {
+                std::printf("[rtcp] sent PLI media_ssrc=%08x\n",
+                            static_cast<unsigned>(*awaiting_idr_ssrc));
+            } else {
+                std::fprintf(stderr, "[rtcp] PLI send failed: %s\n", error.c_str());
             }
         }
 

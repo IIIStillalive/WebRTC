@@ -9,6 +9,7 @@
 //   --jitter-capacity=N       jitter buffer capacity in packets (default 64)
 //   --jitter-delay-ms=N       jitter buffer playout delay (default 30)
 //   --idle-exit-ms=N          RTP diagnostics: after the first frame, exit after N ms without packets (0=off)
+//   --rtcp-pli=IP:PORT        send RTCP picture-loss feedback to an explicit IPv4 endpoint
 //   --unpaced                 push packets without the media clock (queue stress)
 //   --pause-after=N           self-test: pause at displayed frame N
 //   --pause-ms=N              self-test: pause duration in milliseconds
@@ -17,6 +18,7 @@
 
 #include "app/rtc_client.hpp"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +65,22 @@ int main(int argc, char** argv) {
                 std::atoi(arg.c_str() + std::strlen("--jitter-delay-ms="));
         } else if (arg.rfind("--idle-exit-ms=", 0) == 0) {
             config.idle_exit_ms = std::atoi(arg.c_str() + std::strlen("--idle-exit-ms="));
+        } else if (arg.rfind("--rtcp-pli=", 0) == 0) {
+            const auto endpoint = arg.substr(std::strlen("--rtcp-pli="));
+            const auto separator = endpoint.find(':');
+            const auto end = endpoint.data() + endpoint.size();
+            if (separator == std::string::npos || separator == 0) {
+                std::fprintf(stderr, "[app] --rtcp-pli requires IPv4:PORT\n");
+                return EXIT_FAILURE;
+            }
+            const auto parsed = std::from_chars(endpoint.data() + separator + 1, end,
+                                                config.rtcp_feedback_port);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                config.rtcp_feedback_port < 1 || config.rtcp_feedback_port > 65535) {
+                std::fprintf(stderr, "[app] invalid RTCP feedback port\n");
+                return EXIT_FAILURE;
+            }
+            config.rtcp_feedback_host = endpoint.substr(0, separator);
         } else if (arg.rfind("--pause-after=", 0) == 0) {
             config.pause_after_frame = std::atoi(arg.c_str() + std::strlen("--pause-after="));
         } else if (arg.rfind("--pause-ms=", 0) == 0) {
@@ -80,6 +98,10 @@ int main(int argc, char** argv) {
 
     config.display_frame_limit = frame_limit;
     config.screenshot_path = screenshot_path;
+    if (config.rtcp_feedback_port != 0 && config.rtp_port <= 0) {
+        std::fprintf(stderr, "[app] --rtcp-pli requires --rtp\n");
+        return EXIT_FAILURE;
+    }
 
     rtc::RtcClient client;
     client.set_config(config);

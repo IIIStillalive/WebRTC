@@ -1,6 +1,6 @@
 # rtc_video_engine
 
-这是一个面向 Windows 的 C++20 实时视频接收与播放原型。你可以用它播放本地视频，也可以用仓库自带的发送器把 H.264 视频打包成 RTP，经 UDP 发送给播放器，观察包重排、丢包恢复、解码、渲染和超时退出。项目目前完成到 Phase 5，网络输入使用裸 RTP。浏览器 WebRTC 互通、信令、RTCP 和音频见 [后续计划](TASK.md)。
+这是一个面向 Windows 的 C++20 实时视频接收与播放原型。你可以用它播放本地视频，也可以用仓库自带的发送器把 H.264 视频打包成 RTP，经 UDP 发送给播放器，观察包重排、丢包恢复、解码、渲染和超时退出。网络输入使用裸 RTP，可选启用 RTCP 关键帧反馈。浏览器 WebRTC 互通、信令、RTCP 时钟同步和音频见 [后续计划](TASK.md)。
 
 输入和解码各占一个工作线程，主线程负责 GLFW 窗口与 OpenGL 渲染。RTP 包先经过乱序缓冲，再重组为 H.264 访问单元，随后由 FFmpeg 解码。渲染端以三张 `GL_R8` 纹理上传 YUV420P，在 GLSL 中转换为 RGB。压缩包和解码帧通过有界队列传递，帧队列满时丢弃最旧帧。
 
@@ -102,6 +102,7 @@ flowchart TD
 | `--mtu=1200` | 发送端将单个 RTP 数据报大小限制为 1200 字节，较大的 H.264 NAL 使用 FU-A 分片。 |
 | `--jitter-delay-ms=30` | 乱序缓冲的播放等待时间，单位为毫秒。用 `--jitter-capacity=N` 修改缓冲区容量，默认 64。 |
 | `--idle-exit-ms=5000` | 从首帧显示后开始判断空闲。连续约 5000 ms 未收到 UDP 数据报时退出。设为 `0` 可关闭自动退出。首帧前无包时，可用 Esc 或关闭窗口退出。 |
+| `--rtcp-pli=127.0.0.1:5005` | 可选。检测到画面丢失并等待 IDR 时，向指定的独立 IPv4 UDP 控制端口发送 PLI。 |
 
 正常发送时，发送端到达文件末尾后退出。若发送过程中无包的间隔先达到阈值，接收端也会退出。接收端达到空闲阈值时会打印 `no RTP packets for 5000 ms; stopping`，随后打印 `worker threads joined`、`frames_displayed` 和 RTP 统计。接收端退出码 `0` 表示正常结束，`1` 表示文件打开、UDP 绑定或窗口初始化失败，`2` 表示工作线程失败或整次运行未显示任何帧。
 
@@ -111,6 +112,7 @@ flowchart TD
 
 - **模拟发送暂停**：给发送端追加 `--pause-at-frame=100 --pause-ms=7000`，对比 5000 ms 空闲退出和禁用空闲退出时的行为。
 - **模拟发送端重启**：让接收端保持运行，发送端退出后等待约 1.2 秒，再启动第二次发送。默认保留 SSRC，追加 `--ssrc=42` 可模拟新 SSRC。接收端打印 `sender restart`，新流显示首帧后打印 `stream generation=1 first frame displayed`。完整命令见 [T02 验证记录](plan/t02_sender_restart.md)。
+- **验证 RTCP 恢复**：用 `rtp_sender.exe test.mp4 127.0.0.1 5004 --rtcp-listen=5005 --drop-at-frame=60` 启动实时编码的合成画面，接收端追加 `--rtcp-pli=127.0.0.1:5005`。丢帧后接收端发送 PLI，合成发送器重新初始化编码器并发送新编码的 IDR。该演示需要 FFmpeg 的 Windows `h264_mf` 编码器。[T03 验证记录](plan/t03_rtcp_keyframe_feedback.md)
 - **模拟包异常**：发送端支持 `--drop-every=N`、`--dup-every=N`、`--reorder-every=N` 和 `--seq-start=N`。接收端会报告丢包、重复包和乱序包计数，以及需要等待 IDR 的次数。
 - **检查队列压力**：运行 `rtc_video_engine.exe test.mp4 shaders 120 --unpaced --packet-capacity=4 --frame-capacity=2`。默认压缩包队列容量为 24，解码帧队列容量为 3。
 - **检查媒体和解码**：`probe_media.exe test.mp4` 打印媒体信息，`dump_first_frame.exe test.mp4 decoded` 导出 Y/U/V 三个 PGM 平面，`make_reschange_media.exe reschange.ts` 生成分辨率切换测试片段。

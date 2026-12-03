@@ -79,6 +79,9 @@ public:
         // RTP test/diagnostic: close the window after this many ms without any
         // datagram (0 = disabled; a real client normally waits for a resume).
         int idle_exit_ms = 0;
+        std::string rtcp_feedback_host;
+        int rtcp_feedback_port = 0;  // Disabled by default.
+        std::uint32_t rtcp_feedback_ssrc = 0x50AC7321;
         std::string title = "RTC Video Client - Phase 5";
         // Callbacks run on their respective workers and must not throw.
         // Request callback runs on the RTP worker and must return promptly.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,9 @@ public:
     // Error, *error describes the failure.
     ReceiveResult receive(std::vector<std::uint8_t>* buffer, std::size_t* received_size,
                           int timeout_ms, std::string* error);
+    // An ephemeral control socket keeps asynchronous send errors off the RTP socket.
+    bool send_to(const std::string& ipv4, int port, std::span<const std::uint8_t> bytes,
+                 std::string& error) const;
 
 private:
     std::intptr_t socket_ = -1;

@@ -94,7 +94,7 @@ target_include_directories(rtp_sender PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_include_directories(rtp_sender SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
-target_link_libraries(rtp_sender PRIVATE ${FFMPEG_LIBRARIES} Threads::Threads)
+target_link_libraries(rtp_sender PRIVATE rtc_network ${FFMPEG_LIBRARIES} Threads::Threads)
 if(WIN32)
     target_link_libraries(rtp_sender PRIVATE ws2_32)
 endif()

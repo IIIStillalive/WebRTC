@@ -11,6 +11,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -68,6 +69,50 @@ UdpReceiver::~UdpReceiver() {
 
 bool UdpReceiver::is_open() const noexcept {
     return socket_ != -1;
+}
+
+bool UdpReceiver::send_to(const std::string& ipv4, int port, std::span<const std::uint8_t> bytes,
+                          std::string& error) const {
+    sockaddr_in target{};
+    target.sin_family = AF_INET;
+    if (!is_open() || port < 1 || port > 65535 || bytes.empty() || bytes.size() > 65507 ||
+        inet_pton(AF_INET, ipv4.c_str(), &target.sin_addr) != 1) {
+        error = "invalid UDP control destination or payload";
+        return false;
+    }
+    target.sin_port = htons(static_cast<unsigned short>(port));
+    const NativeSocket handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#ifdef _WIN32
+    if (handle == INVALID_SOCKET) {
+        error = last_error("control socket");
+        return false;
+    }
+    const DWORD timeout = 20;
+    const int configured = setsockopt(handle, SOL_SOCKET, SO_SNDTIMEO,
+                                      reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    const int sent = configured == 0 ?
+        sendto(handle, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()),
+               0, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) : -1;
+#else
+    if (handle < 0) {
+        error = last_error("control socket");
+        return false;
+    }
+    const timeval timeout{0, 20000};
+    const int configured = setsockopt(handle, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    const auto sent = configured == 0 ?
+        sendto(handle, bytes.data(), bytes.size(), 0,
+               reinterpret_cast<const sockaddr*>(&target), sizeof(target)) : -1;
+#endif
+    if (sent < 0) {
+        error = last_error(configured == 0 ? "control sendto" : "control socket timeout");
+    }
+#ifdef _WIN32
+    closesocket(handle);
+#else
+    ::close(handle);
+#endif
+    return sent >= 0;
 }
 
 bool UdpReceiver::open(int port, std::string* error) {

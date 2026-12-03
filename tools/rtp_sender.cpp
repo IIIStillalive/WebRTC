@@ -16,13 +16,18 @@
 //   --reorder-every=N    swap every Nth generated packet with the following one
 //   --pause-at-frame=N   stop sending for --pause-ms after frame N (resume test)
 //   --pause-ms=N         sender pause length in milliseconds
+//   --rtcp-listen=PORT   send synthetic video and listen for keyframe feedback
+//   --drop-at-frame=N    omit one synthetic access unit (1-based)
 //
 // The equivalent FFmpeg command on a machine that has ffmpeg.exe:
 //   ffmpeg -re -i test.mp4 -an -c:v copy -f rtp rtp://127.0.0.1:5004
 
 #include "common/av_raii.hpp"
+#include "network/rtcp_feedback.hpp"
+#include "network/udp_receiver.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -32,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -68,6 +74,8 @@ struct Options {
     int reorder_every = 0;
     int pause_at_frame = 0;
     int pause_ms = 0;
+    int rtcp_port = 0;
+    int drop_at_frame = 0;
 };
 
 struct NalUnit {
@@ -121,6 +129,18 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
                 options->duplicate_every = std::atoi(argument.c_str() + std::strlen("--dup-every="));
             } else if (argument.rfind("--reorder-every=", 0) == 0) {
                 options->reorder_every = std::atoi(argument.c_str() + std::strlen("--reorder-every="));
+            } else if (argument.rfind("--rtcp-listen=", 0) == 0 ||
+                       argument.rfind("--drop-at-frame=", 0) == 0) {
+                const bool listen = argument.rfind("--rtcp-listen=", 0) == 0;
+                const auto value = std::string_view(argument).substr(listen ? 14 : 16);
+                const auto end = value.data() + value.size();
+                int& field = listen ? options->rtcp_port : options->drop_at_frame;
+                const auto parsed = std::from_chars(value.data(), end, field);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || field < 1 ||
+                    field > (listen ? 65535 : 149)) {
+                    *error = "invalid feedback demo port or frame number";
+                    return false;
+                }
             } else if (argument.rfind("--pause-at-frame=", 0) == 0) {
                 options->pause_at_frame = std::atoi(argument.c_str() + std::strlen("--pause-at-frame="));
             } else if (argument.rfind("--pause-ms=", 0) == 0) {
@@ -149,6 +169,10 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
     }
     if (options->pause_at_frame < 0 || options->pause_ms < 0) {
         *error = "pause values must be non-negative";
+        return false;
+    }
+    if (options->drop_at_frame != 0 && options->rtcp_port == 0) {
+        *error = "--drop-at-frame requires --rtcp-listen";
         return false;
     }
     return true;
@@ -427,7 +451,7 @@ public:
 
     // Emits one RTP payload; marker flag is set by the caller for AU boundaries.
     bool emit(std::vector<std::uint8_t> payload, bool marker, std::uint32_t timestamp90,
-              std::string* error) {
+              std::string* error, bool drop = false) {
         if (payload.empty()) {
             return true;
         }
@@ -440,7 +464,8 @@ public:
         std::memcpy(packet.data() + 12, payload.data(), payload.size());
 
         ++generated_;
-        if (options_.drop_every > 0 && generated_ % static_cast<std::uint64_t>(options_.drop_every) == 0) {
+        if (drop || (options_.drop_every > 0 &&
+                     generated_ % static_cast<std::uint64_t>(options_.drop_every) == 0)) {
             ++dropped_;
             return true;
         }
@@ -543,6 +568,185 @@ private:
     std::uint32_t first_timestamp90_ = 0;
 };
 
+std::vector<NalUnit> split_annex_b(const AVPacket& packet) {
+    constexpr std::array<std::uint8_t, 3> prefix{0, 0, 1};
+    const auto* end = packet.data + packet.size;
+    auto* marker = std::search(static_cast<const std::uint8_t*>(packet.data), end,
+                               prefix.begin(), prefix.end());
+    std::vector<NalUnit> units;
+    while (marker != end) {
+        const auto* begin = marker + prefix.size();
+        marker = std::search(begin, end, prefix.begin(), prefix.end());
+        const auto* nal_end = marker;
+        while (nal_end > begin && nal_end[-1] == 0) {
+            --nal_end;
+        }
+        if (begin != nal_end) {
+            units.push_back({std::vector<std::uint8_t>(begin, nal_end)});
+        }
+    }
+    return units;
+}
+
+rtc::AvCodecContextPtr open_feedback_encoder() {
+    const auto* codec = avcodec_find_encoder_by_name("h264_mf");
+    if (!codec) {
+        return {};
+    }
+    rtc::AvCodecContextPtr encoder(avcodec_alloc_context3(codec));
+    if (!encoder) {
+        return {};
+    }
+    encoder->width = 320;
+    encoder->height = 180;
+    encoder->pix_fmt = AV_PIX_FMT_NV12;
+    encoder->time_base = {1, 30};
+    encoder->framerate = {30, 1};
+    encoder->gop_size = 300;
+    encoder->max_b_frames = 0;
+    encoder->bit_rate = 300'000;
+    if (avcodec_open2(encoder.get(), codec, nullptr) < 0) {
+        return {};
+    }
+    return encoder;
+}
+
+bool run_feedback_demo(const Options& options, std::string& error) {
+    using namespace rtc::network;
+    UdpReceiver control;
+    Sender sender(options, options.ssrc);
+    if (!control.open(options.rtcp_port, &error) || !sender.open_socket(&error)) {
+        return false;
+    }
+    auto encoder = open_feedback_encoder();
+    auto frame = rtc::make_av_frame();
+    auto packet = rtc::make_av_packet();
+    if (!encoder || !frame || !packet) {
+        error = "feedback demo requires a working FFmpeg h264_mf encoder";
+        return false;
+    }
+    frame->width = encoder->width;
+    frame->height = encoder->height;
+    frame->format = encoder->pix_fmt;
+    if (av_frame_get_buffer(frame.get(), 0) < 0) {
+        error = "could not allocate synthetic video frame";
+        return false;
+    }
+    std::printf("[sender] synthetic H.264, listening for RTCP on UDP %d\n", options.rtcp_port);
+    KeyframeFeedbackLimiter limiter;
+    std::optional<KeyframeFeedback> last_fir;
+    std::vector<std::uint8_t> control_buffer;
+    bool requested_idr = false;
+    const auto drain = [&] {
+        for (;;) {
+            const int status = avcodec_receive_packet(encoder.get(), packet.get());
+            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
+                return true;
+            }
+            if (status < 0 || packet->size <= 0 || packet->pts < 0) {
+                error = "could not read timestamped H.264 encoder output";
+                return false;
+            }
+            const auto units = split_annex_b(*packet);
+            if (units.empty()) {
+                error = "encoder returned no Annex B NAL units";
+                return false;
+            }
+            const bool drop = packet->pts + 1 == options.drop_at_frame;
+            const auto timestamp = static_cast<std::uint32_t>(packet->pts) * 3000u;
+            const bool idr = std::any_of(units.begin(), units.end(),
+                                         [](const NalUnit& unit) { return unit.type() == 5; });
+            std::vector<std::vector<std::uint8_t>> payloads;
+            packetize_access_unit(units, options.mtu, &payloads);
+            for (std::size_t i = 0; i < payloads.size(); ++i) {
+                if (!sender.emit(std::move(payloads[i]), i + 1 == payloads.size(),
+                                 timestamp, &error, drop)) {
+                    return false;
+                }
+            }
+            if (drop) {
+                std::printf("[sender] injected loss at frame %d\n", options.drop_at_frame);
+            } else if (requested_idr && idr) {
+                std::printf("[sender] sent newly encoded IDR after RTCP feedback (timestamp=%u)\n",
+                            static_cast<unsigned>(timestamp));
+                requested_idr = false;
+            }
+            av_packet_unref(packet.get());
+        }
+    };
+
+    for (int i = 0; i < 150; ++i) {
+        sender.pace(static_cast<std::uint32_t>(i) * 3000u);
+        for (int poll = 0; poll < 8; ++poll) {
+            std::size_t size = 0;
+            const auto result = control.receive(&control_buffer, &size, 0, &error);
+            if (result == ReceiveResult::Error) {
+                return false;
+            }
+            if (result == ReceiveResult::Timeout) {
+                break;
+            }
+            const auto feedback = parse_keyframe_feedback(std::span(control_buffer).first(size));
+            if (!feedback || feedback->media_ssrc != options.ssrc) {
+                continue;
+            }
+            const bool fir = feedback->kind == FeedbackKind::Fir;
+            if (fir && last_fir && last_fir->sender_ssrc == feedback->sender_ssrc &&
+                last_fir->fir_sequence == feedback->fir_sequence) {
+                continue;
+            }
+            const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (requested_idr || !limiter.allow(now)) {
+                continue;
+            }
+            if (fir) {
+                last_fir = feedback;
+            }
+            std::printf("[rtcp] received %s media_ssrc=%08x\n",
+                        fir ? "FIR" : "PLI", static_cast<unsigned>(feedback->media_ssrc));
+            // The first picture of a fresh encoder is an IDR, independent of
+            // codec-specific forced-I-picture options.
+            encoder.reset();
+            encoder = open_feedback_encoder();
+            if (!encoder) {
+                error = "could not refresh H.264 encoder";
+                return false;
+            }
+            requested_idr = true;
+            break;
+        }
+        if (av_frame_make_writable(frame.get()) < 0) {
+            error = "could not write synthetic video frame";
+            return false;
+        }
+        for (int y = 0; y < frame->height; ++y) {
+            std::fill_n(frame->data[0] + y * frame->linesize[0], frame->width,
+                        static_cast<std::uint8_t>(32 + (y + 2 * i) % 180));
+        }
+        for (int y = 0; y < frame->height / 2; ++y) {
+            std::fill_n(frame->data[1] + y * frame->linesize[1], frame->width, std::uint8_t{128});
+        }
+        frame->pts = i;
+        if (avcodec_send_frame(encoder.get(), frame.get()) < 0) {
+            error = "could not send synthetic frame to the encoder";
+            return false;
+        }
+        if (!drain()) {
+            return false;
+        }
+    }
+    if (avcodec_send_frame(encoder.get(), nullptr) < 0) {
+        error = "could not flush the synthetic encoder";
+        return false;
+    }
+    if (!drain() || !sender.flush(&error)) {
+        return false;
+    }
+    sender.print_stats();
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -551,6 +755,13 @@ int main(int argc, char** argv) {
     if (!parse_options(argc, argv, &options, &error)) {
         std::fprintf(stderr, "[sender] %s\n", error.c_str());
         return 1;
+    }
+    if (options.rtcp_port != 0) {
+        if (!run_feedback_demo(options, error)) {
+            std::fprintf(stderr, "[sender] %s\n", error.c_str());
+            return 1;
+        }
+        return 0;
     }
 
     AVFormatContext* raw_format = nullptr;
