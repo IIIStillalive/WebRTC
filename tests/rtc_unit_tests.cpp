@@ -2,6 +2,7 @@
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
 #include "network/rtcp_feedback.hpp"
+#include "network/rtcp_sender_report.hpp"
 #include "network/rtp_source.hpp"
 
 #include <chrono>
@@ -133,6 +134,55 @@ void rtcp_feedback() {
     check(limiter.allow(1000000));
 }
 
+void rtcp_sender_report() {
+    using namespace std::chrono;
+    constexpr std::uint32_t ssrc = 0x12345678;
+    const auto wall = sys_days{year{2040}/1/1} + 125ms;  // NTP era after the 2036 wrap.
+    const auto ntp = to_ntp_timestamp(wall);
+    const RtcpSenderReport sample{ssrc, ntp, 0xfffffff0, 15, 12000};
+    const auto bytes = encode_sender_report(sample);
+    check(bytes[0] == 0x80 && bytes[1] == 200 && bytes[3] == 6);
+    check(bytes[4] == 0x12 && bytes[7] == 0x78 && bytes[16] == 0xff && bytes[19] == 0xf0);
+    check(to_ntp_timestamp(system_clock::time_point{} + 500ms) == 0x83aa7e8080000000ULL);
+
+    std::vector<std::uint8_t> compound(bytes.begin(), bytes.end());
+    compound.insert(compound.end(), {0x81, 202, 0, 2, 0x12, 0x34, 0x56, 0x78, 1, 1, 'a', 0});
+    const auto parsed = parse_sender_report(compound, ssrc);
+    check(parsed && parsed->ssrc == ssrc && parsed->ntp_timestamp == ntp &&
+          parsed->rtp_timestamp == sample.rtp_timestamp && parsed->packet_count == 15 &&
+          parsed->octet_count == 12000);
+    check(!parse_sender_report(compound, ssrc + 1));
+    check(!parse_sender_report(std::span(compound).first(compound.size() - 1), ssrc));
+    auto malformed = bytes;
+    malformed[0] = 0x81;  // Advertises a missing reception report block.
+    check(!parse_sender_report(malformed, ssrc));
+    malformed[0] = 0xa0;  // Claims padding longer than the RTCP packet.
+    malformed.back() = 0xff;
+    check(!parse_sender_report(malformed, ssrc));
+    std::vector<std::uint8_t> padded(bytes.begin(), bytes.end());
+    padded[0] = 0xa0;
+    padded[3] = 7;
+    padded.insert(padded.end(), {0, 0, 0, 4});
+    check(parse_sender_report(padded, ssrc).has_value());
+    padded.back() = 1;
+    check(!parse_sender_report(padded, ssrc));
+
+    RtpSenderClock clock(90000);
+    check(!clock.map(sample.rtp_timestamp));
+    auto missing = sample;
+    missing.ntp_timestamp = 0;
+    check(!clock.update(missing, wall));
+    check(!clock.update(sample, wall + days{2}));
+    check(clock.update(*parsed, wall + 10ms));
+    check(clock.map(sample.rtp_timestamp) == wall);
+    check(clock.map(sample.rtp_timestamp + 90000u) == wall + 1s);
+    check(clock.map(sample.rtp_timestamp - 45000u) == wall - 500ms);
+    check(!clock.map(sample.rtp_timestamp + 0x80000000u));
+    check(!clock.update(sample, wall + 20ms));
+    clock.reset();
+    check(!clock.map(sample.rtp_timestamp));
+}
+
 void rtp_restart() {
     using Action = RtpSource::Action;
     const std::uint8_t sps[] = {0x78, 0, 1, 0x67, 0, 1, 0x68};
@@ -260,6 +310,7 @@ int main(int argc, char** argv) {
         {"jitter_overflow", jitter_overflow},
         {"rtp_restart", rtp_restart},
         {"rtcp_feedback", rtcp_feedback},
+        {"rtcp_sender_report", rtcp_sender_report},
         {"h264_assembly", h264_assembly}, {"h264_recovery", h264_recovery},
         {"queue_close", queue_close},
     };

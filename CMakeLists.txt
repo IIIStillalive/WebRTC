@@ -19,6 +19,7 @@ add_library(rtc_network STATIC
     src/network/rtp_packet.cpp
     src/network/rtp_source.cpp
     src/network/rtcp_feedback.cpp
+    src/network/rtcp_sender_report.cpp
     src/network/udp_receiver.cpp
 )
 target_include_directories(rtc_network PUBLIC
@@ -136,6 +137,7 @@ if(BUILD_TESTING)
         target_compile_options(rtc_unit_tests PRIVATE /utf-8 /W4 /permissive-)
     endif()
     foreach(test_case IN ITEMS jitter_order jitter_startup_wrap jitter_overflow rtp_restart rtcp_feedback
+                               rtcp_sender_report
                                h264_assembly h264_recovery queue_close)
         add_test(NAME ${test_case} COMMAND rtc_unit_tests ${test_case})
         set_tests_properties(${test_case} PROPERTIES TIMEOUT 10)
