@@ -108,6 +108,8 @@ flowchart TD
 | `--audio-ssrc=7001` | 可选。在同一个 RTP 端口接收指定 SSRC 的 PT 0（PCMU/8000 单声道），通过默认 Windows WaveOut 设备播放。视频使用另一个 SSRC。 |
 | `--mute-audio` | 可选。开启音频时以静音方式运行，将零值 PCM 提交到同一个输出设备。 |
 | `--av-sync=750` | 可选。以音频设备播放位置调度视频，数字是音频预缓冲时间（毫秒，1–1500）。需要 `--audio-ssrc`、`--rtcp-sr-port` 和发送端两路共同时钟的 SR。 |
+| `--hw-decode=d3d11va` | 可选。请求 Windows D3D11VA 硬件解码 H.264，设置失败或格式不支持时回退到软件。 |
+| `--hw-adapter=0` | 可选。和 `--hw-decode=d3d11va` 一起指定 DXGI 适配器索引。省略时使用默认设备。 |
 
 正常发送时，发送端到达文件末尾后退出。若发送过程中无包的间隔先达到阈值，接收端也会退出。接收端达到空闲阈值时会打印 `no RTP packets for 5000 ms; stopping`，随后打印 `worker threads joined`、`frames_displayed` 和 RTP 统计。接收端退出码 `0` 表示正常结束，`1` 表示文件打开、UDP 绑定或窗口初始化失败，`2` 表示工作线程失败或整次运行未显示任何帧。
 
@@ -121,6 +123,7 @@ flowchart TD
 - **测量发送到显示的延迟**：在同一台机器上运行 RTP 收发示例，两端追加 `--rtcp-sr-port=5006`，接收端再追加 `--measure-latency`。接收端先打印 `accepted SR`，再打印 `sender_to_display_ms`。跨主机测量前需用外部时钟同步，两端的时钟偏差会直接进入结果。[T04 验证记录](plan/t04_sender_clock.md)
 - **播放 RTP 音频**：接收端追加 `--audio-ssrc=7001`，在项目根目录另开一个终端执行 `python tools/rtp_pcmu_sender.py 127.0.0.1 5004 --ssrc 7001`，同时用原 `rtp_sender.exe` 命令发送视频。接收端追加 `--mute-audio` 可验证静音。[T05 验证记录](plan/t05_rtp_audio_playback.md)
 - **验证音视频同步**：两路发送器在同一时刻分别发出白屏闪光和 400 Hz 短音，并发送共享时钟的 SR。开启 `--av-sync` 后，按空格暂停或恢复音视频。完整命令与偏差统计见 [T06 验证记录](plan/t06_av_sync.md)。
+- **验证 Windows 硬解**：给本地或 RTP 播放命令追加 `--hw-decode=d3d11va`。日志出现 `output backend=d3d11va` 表示已解码并下载 GPU 帧。用 `make_reschange_media.exe reschange-h264.ts --h264` 可生成两种分辨率的 H.264 样片。[T07 验证记录](plan/t07_windows_hw_decode.md)
 - **模拟包异常**：发送端支持 `--drop-every=N`、`--dup-every=N`、`--reorder-every=N` 和 `--seq-start=N`。接收端会报告丢包、重复包和乱序包计数，以及需要等待 IDR 的次数。
 - **检查队列压力**：运行 `rtc_video_engine.exe test.mp4 shaders 120 --unpaced --packet-capacity=4 --frame-capacity=2`。默认压缩包队列容量为 24，解码帧队列容量为 3。
 - **检查媒体和解码**：`probe_media.exe test.mp4` 打印媒体信息，`dump_first_frame.exe test.mp4 decoded` 导出 Y/U/V 三个 PGM 平面，`make_reschange_media.exe reschange.ts` 生成分辨率切换测试片段。
@@ -129,4 +132,4 @@ flowchart TD
 
 RTP 输入需要带内 SPS/PPS，丢包后可能要等下一个可解码的 IDR。开播前的乱序缓冲可以处理初始序号回绕，例如先收到 `0`、随后收到 `65535` 时仍按 `65535 → 0` 交付。发送端重启通过静默时间、SSRC、序号和媒体时间戳识别，适用条件见 [T02 验证记录](plan/t02_sender_restart.md)。RTP 停止时 FFmpeg 中尚未输出的末尾帧可能缺失，重启前后的播放漂移需要按各自时间轴解读。
 
-`RtcClient::Config` 提供关键帧请求回调、解码器工厂、可覆盖显示延迟测量的发送端时钟回调，以及显式音频轨道配置。同步模式依赖来自音频与视频的 RTCP SR 和可用的音频设备游标，缺少时钟时回退到视频调度。后续实现及验收条件见 [TASK.md](TASK.md)。线程所有权、缓冲区和阶段验证详见 [架构说明](plan/architecture.md) 与 [阶段报告](plan/phase5_report.md)。
+`RtcClient::Config` 提供关键帧请求回调、解码器工厂、可覆盖显示延迟测量的发送端时钟回调，以及显式音频轨道配置。同步模式依赖来自音频与视频的 RTCP SR 和可用的音频设备游标，缺少时钟时回退到视频调度。D3D11VA 帧经 CPU 内存转交给现有 OpenGL 渲染器，运行中下载失败会报错。后续实现及验收条件见 [TASK.md](TASK.md)。线程所有权、缓冲区和阶段验证详见 [架构说明](plan/architecture.md) 与 [阶段报告](plan/phase5_report.md)。

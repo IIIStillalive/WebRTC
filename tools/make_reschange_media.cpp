@@ -2,11 +2,10 @@
 // (640x360 for 2 s, then 1280x720 for 2 s). Used to verify that the decoder and
 // renderer handle a mid-stream resolution change without an external ffmpeg.exe.
 //
-// Usage: make_reschange_media [output.ts]
+// Usage: make_reschange_media [output.ts] [--h264]
 //
-// Encoder selection: libx264 if this FFmpeg build has it, otherwise the native
-// MPEG-2 encoder (both are carried in MPEG-TS, where the decoder re-reads the
-// sequence header mid-stream).
+// Default: libx264 if available, otherwise MPEG-2 or MPEG-4. --h264 requires
+// H.264 and permits the Windows Media Foundation encoder as a fallback.
 
 #include "common/av_raii.hpp"
 
@@ -51,10 +50,17 @@ void fill_frame(AVFrame* frame, int index, bool second_segment) {
     const std::uint8_t u = second_segment ? 60 : 200;
     const std::uint8_t v = second_segment ? 200 : 60;
     for (int y = 0; y < chroma_height; ++y) {
-        std::memset(frame->data[1] + static_cast<std::size_t>(y) * frame->linesize[1], u,
-                    static_cast<std::size_t>(chroma_width));
-        std::memset(frame->data[2] + static_cast<std::size_t>(y) * frame->linesize[2], v,
-                    static_cast<std::size_t>(chroma_width));
+        auto* chroma = frame->data[1] + static_cast<std::size_t>(y) * frame->linesize[1];
+        if (frame->format == AV_PIX_FMT_NV12) {
+            for (int x = 0; x < chroma_width; ++x) {
+                chroma[2 * x] = u;
+                chroma[2 * x + 1] = v;
+            }
+        } else {
+            std::memset(chroma, u, static_cast<std::size_t>(chroma_width));
+            std::memset(frame->data[2] + static_cast<std::size_t>(y) * frame->linesize[2], v,
+                        static_cast<std::size_t>(chroma_width));
+        }
     }
 }
 
@@ -65,14 +71,14 @@ AvCodecContextPtr make_encoder(const AVCodec* codec, int width, int height) {
     }
     context->width = width;
     context->height = height;
-    context->pix_fmt = AV_PIX_FMT_YUV420P;
+    context->pix_fmt = std::strcmp(codec->name, "h264_mf") == 0 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
     context->time_base = {1, 30};
     context->framerate = kFrameRate;
     context->gop_size = 30;
     context->max_b_frames = 0;  // pts == dts keeps the mux timeline simple
     context->bit_rate = 2'000'000;
 
-    if (codec->id == AV_CODEC_ID_H264 && context->priv_data != nullptr) {
+    if (std::strcmp(codec->name, "libx264") == 0 && context->priv_data != nullptr) {
         av_opt_set(context->priv_data, "preset", "veryfast", 0);
     }
     if (avcodec_open2(context.get(), codec, nullptr) < 0) {
@@ -115,7 +121,7 @@ bool encode_segment(AVCodecContext* context, AVStream* stream, AVFormatContext* 
     AvFramePtr frame(raw_frame);
     AvPacketPtr packet(raw_packet);
 
-    frame->format = AV_PIX_FMT_YUV420P;
+    frame->format = context->pix_fmt;
     frame->width = context->width;
     frame->height = context->height;
     if (av_frame_get_buffer(frame.get(), 0) < 0) {
@@ -156,20 +162,30 @@ bool encode_segment(AVCodecContext* context, AVStream* stream, AVFormatContext* 
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::string output_path = argc > 1 ? argv[1] : "reschange.ts";
+    const bool require_h264 = argc > 1 && std::strcmp(argv[argc - 1], "--h264") == 0;
+    const int path_count = argc - 1 - (require_h264 ? 1 : 0);
+    if (path_count > 1 || (path_count == 1 && std::strncmp(argv[1], "--", 2) == 0)) {
+        std::fprintf(stderr, "usage: make_reschange_media [output.ts] [--h264]\n");
+        return 1;
+    }
+    const std::string output_path = path_count == 1 ? argv[1] : "reschange.ts";
 
     // Prefer libx264; otherwise a software encoder that accepts yuv420p. Note:
     // avcodec_find_encoder(AV_CODEC_ID_H264) can return a hardware encoder
     // (h264_d3d12va) that only accepts D3D12 frames, so name lookup is used.
     const AVCodec* codec = avcodec_find_encoder_by_name("libx264");
-    if (codec == nullptr) {
+    if (codec == nullptr && require_h264) {
+        codec = avcodec_find_encoder_by_name("h264_mf");
+    }
+    if (codec == nullptr && !require_h264) {
         codec = avcodec_find_encoder_by_name("mpeg2video");
     }
-    if (codec == nullptr) {
+    if (codec == nullptr && !require_h264) {
         codec = avcodec_find_encoder_by_name("mpeg4");
     }
     if (codec == nullptr) {
-        std::fprintf(stderr, "[gen] no usable software H.264/MPEG-2/MPEG-4 encoder\n");
+        std::fprintf(stderr, "[gen] %s\n", require_h264
+            ? "no H.264 encoder (libx264 or h264_mf)" : "no usable H.264/MPEG-2/MPEG-4 encoder");
         return 1;
     }
     std::printf("[gen] encoder: %s\n", codec->name);
