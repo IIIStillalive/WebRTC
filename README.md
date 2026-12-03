@@ -100,6 +100,19 @@ Rename-Item "$signal/answer.tmp" 'answer.sdp'
 
 同机验证使用一条 H.264 视频轨。信令超时涵盖 ICE 收集、等待 answer 和建立连接。WebRTC 模式下，配置的空闲超时从开始播放阶段起计时，收到有效 RTP 后刷新。
 
+### 配置 STUN 和 TURN
+
+启动播放器前，在同一个终端配置下面的环境变量。地址接受 DNS 名或 IPv4，省略端口时使用 3478。当前 TURN 使用 UDP。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `RTC_WEBRTC_STUN_URL` | `stun:host[:port]`，用于收集 server-reflexive 候选 |
+| `RTC_WEBRTC_TURN_URL` | `turn:host[:port]`，用于申请中继 |
+| `RTC_WEBRTC_TURN_USERNAME`、`RTC_WEBRTC_TURN_PASSWORD` | TURN 服务签发的短时凭据。只通过进程环境传入 |
+| `RTC_WEBRTC_ICE_POLICY` | 默认 `all`。设为 `relay` 时，原生端只发布本地 relay 候选，且只有 ICE 提名的本地候选确实为 relay 才开始播放 |
+
+原生端日志会记录收集到的候选数量和最终候选对类型。本机 TURN 已实际中继播放，两个独立网络之间的直连和中继仍需现场验证。跨网步骤见 [T10 验证记录](plan/t10_webrtc_nat_traversal.md)。
+
 ## 完整示例：本机 RTP 收发与超时退出
 
 打开两个终端，都进入 `WebRTC\build-nmake`。先启动接收端，等日志出现 `RTP input` 后再启动发送端，以便收到开头的 SPS/PPS 和 IDR。UDP 使用单向数据报，这个示例通过地址和端口建立收发路径，无需握手。
