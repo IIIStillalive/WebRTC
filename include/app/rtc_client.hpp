@@ -23,6 +23,7 @@ struct GLFWwindow;
 
 namespace rtc::network {
 class UdpReceiver;
+class WebRtcReceiver;
 }
 
 namespace rtc::codec {
@@ -110,6 +111,10 @@ public:
     // Codec parameters are H.264-only; SPS/PPS must arrive in-band (they do in
     // the bundled test stream and in the in-repo sender).
     bool open_rtp(int port, std::string* error);
+#ifdef RTC_BROWSER_VIDEO
+    // The connected receiver must outlive the client and its worker.
+    bool open_webrtc(network::WebRtcReceiver& receiver, std::string* error);
+#endif
     bool open_window(const std::string& shader_dir, std::string* error);
 
     // Starts the threads, runs the render loop until the window closes (or the
@@ -128,6 +133,7 @@ public:
 private:
     void source_loop(std::stop_token token);
     void rtp_loop(std::stop_token token);
+    bool prepare_rtp_playback(std::string* error);
     void decoder_loop(std::stop_token token);
     void wait_until_due(std::int64_t media_us, std::stop_token token);
     void set_error(const std::string& message);
@@ -188,6 +194,9 @@ private:
     bool rtp_mode_ = false;
     int rtp_port_ = 0;
     std::unique_ptr<network::UdpReceiver> rtp_receiver_;  // bound in open_rtp()
+#ifdef RTC_BROWSER_VIDEO
+    network::WebRtcReceiver* webrtc_receiver_ = nullptr;
+#endif
     std::unique_ptr<network::UdpReceiver> rtcp_receiver_;
     // The network worker owns SR ingestion; the render thread reads the mapping.
     std::mutex sender_clock_mutex_;

@@ -7,6 +7,9 @@
 
 #include "network/rtp_pcmu_track.hpp"
 #include "network/udp_receiver.hpp"
+#ifdef RTC_BROWSER_VIDEO
+#include "network/webrtc_receiver.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -167,14 +170,10 @@ bool RtcClient::open_rtp(int port, std::string* error) {
         return false;
     }
 
-    rtp_mode_ = true;
-    rtp_port_ = port;
-
     // Bind before the window opens: a busy port or an address conflict must
     // fail startup instead of leaving a worker that exits with no video.
     rtp_receiver_ = std::make_unique<network::UdpReceiver>();
     if (!rtp_receiver_->open(port, error)) {
-        rtp_mode_ = false;
         rtp_receiver_.reset();
         return false;
     }
@@ -185,11 +184,31 @@ bool RtcClient::open_rtp(int port, std::string* error) {
                                                   : "RTCP SR bind: " + *error;
             rtcp_receiver_.reset();
             rtp_receiver_.reset();
-            rtp_mode_ = false;
             return false;
         }
     }
 
+    if (!prepare_rtp_playback(error)) {
+        rtcp_receiver_.reset();
+        rtp_receiver_.reset();
+        return false;
+    }
+    rtp_port_ = port;
+    return true;
+}
+
+#ifdef RTC_BROWSER_VIDEO
+bool RtcClient::open_webrtc(network::WebRtcReceiver& receiver, std::string* error) {
+    if (!error || !prepare_rtp_playback(error)) {
+        return false;
+    }
+    webrtc_receiver_ = &receiver;
+    config_.request_keyframe = [&receiver](std::uint32_t) { receiver.request_keyframe(); };
+    return true;
+}
+#endif
+
+bool RtcClient::prepare_rtp_playback(std::string* error) {
     // H.264 without extradata: the decoder configures itself from the in-band
     // SPS/PPS the sender prepends to the first IDR access unit.
     codec_parameters_.reset(avcodec_parameters_alloc());
@@ -203,6 +222,7 @@ bool RtcClient::open_rtp(int port, std::string* error) {
 
     packet_queue_ = std::make_unique<BoundedQueue<EncodedPacket>>(config_.packet_queue_capacity);
     frame_queue_ = std::make_unique<BoundedQueue<VideoFrame>>(config_.frame_queue_capacity);
+    rtp_mode_ = true;
     return true;
 }
 
@@ -505,6 +525,11 @@ int RtcClient::run() {
     });
     decoder_thread_ = std::jthread([this](std::stop_token token) { decoder_loop(token); });
     const auto run_start = std::chrono::steady_clock::now();
+#ifdef RTC_BROWSER_VIDEO
+    const auto browser_start_us = webrtc_receiver_ ? PlaybackClock::now_us() : 0;
+#else
+    constexpr std::int64_t browser_start_us = 0;
+#endif
 
     VideoFrame pending;
     std::uint64_t anchored_generation = 0;
@@ -533,9 +558,9 @@ int RtcClient::run() {
         // Optional test termination: the sender disappeared or stopped without
         // closing anything (a window close remains the default way to stop).
         if (rtp_mode_ && config_.idle_exit_ms > 0 &&
-            frames_displayed_.load(std::memory_order_relaxed) > 0) {
+            (browser_start_us != 0 || frames_displayed_.load(std::memory_order_relaxed) > 0)) {
             const std::int64_t last_activity =
-                last_rtp_activity_us_.load(std::memory_order_relaxed);
+                std::max(browser_start_us, last_rtp_activity_us_.load(std::memory_order_relaxed));
             if (last_activity > 0 &&
                 PlaybackClock::now_us() - last_activity >
                     static_cast<std::int64_t>(config_.idle_exit_ms) * 1000) {
@@ -555,6 +580,11 @@ int RtcClient::run() {
         }
 
         if (pending.valid()) {
+#ifdef RTC_BROWSER_VIDEO
+            if (webrtc_receiver_ && clock_.paused() && frame_queue_->closed()) {
+                break;
+            }
+#endif
             if (pending.stream_generation() != stream_generation_.load(std::memory_order_acquire)) {
                 pending = VideoFrame{};
                 continue;

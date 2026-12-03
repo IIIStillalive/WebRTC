@@ -9,6 +9,9 @@
 #include "network/rtp_pcmu_track.hpp"
 #include "network/rtp_source.hpp"
 #include "network/udp_receiver.hpp"
+#ifdef RTC_BROWSER_VIDEO
+#include "network/webrtc_receiver.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -102,7 +105,15 @@ void RtcClient::source_loop(std::stop_token token) {
 }
 
 void RtcClient::rtp_loop(std::stop_token token) {
-    if (!rtp_receiver_ || !rtp_receiver_->is_open()) {
+#ifdef RTC_BROWSER_VIDEO
+    auto* const browser = webrtc_receiver_;
+#endif
+    auto* const receiver = rtp_receiver_.get();
+    if ((!receiver || !receiver->is_open())
+#ifdef RTC_BROWSER_VIDEO
+        && !browser
+#endif
+    ) {
         const std::string message = "RTP receiver is not bound";
         std::fprintf(stderr, "[rtp] %s\n", message.c_str());
         set_error(message);
@@ -110,10 +121,11 @@ void RtcClient::rtp_loop(std::stop_token token) {
         frame_queue_->close();
         return;
     }
-    network::UdpReceiver& receiver = *rtp_receiver_;
     std::string error;
-    std::printf("[rtp] listening on udp://0.0.0.0:%d (jitter=%zu packets, delay=%d ms)\n",
-                rtp_port_, config_.jitter_capacity, config_.jitter_delay_ms);
+    if (receiver) {
+        std::printf("[rtp] listening on udp://0.0.0.0:%d (jitter=%zu packets, delay=%d ms)\n",
+                    rtp_port_, config_.jitter_capacity, config_.jitter_delay_ms);
+    }
 
     network::JitterBuffer jitter(config_.jitter_capacity,
                                  static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
@@ -162,7 +174,6 @@ void RtcClient::rtp_loop(std::stop_token token) {
     std::int64_t held_arrival_us = 0;
     std::uint64_t generation = 0;
     std::vector<std::uint8_t> datagram;
-    std::size_t datagram_size = 0;
     std::uint64_t malformed = 0;
     std::uint64_t queue_drops = 0;
     std::uint64_t foreign = 0;  // Packets rejected by source selection or restart probation.
@@ -172,6 +183,12 @@ void RtcClient::rtp_loop(std::stop_token token) {
     std::uint64_t rate_last_received = 0;
 
     while (!token.stop_requested() && !packet_queue_->closed() && !socket_failed) {
+#ifdef RTC_BROWSER_VIDEO
+        if (browser && browser->disconnected()) {
+            std::printf("[webrtc] peer disconnected\n");
+            break;
+        }
+#endif
         const bool paused = sync_audio && clock_.paused();
         if (paused != audio_paused) {
             audio_paused = paused;
@@ -193,8 +210,24 @@ void RtcClient::rtp_loop(std::stop_token token) {
         // Receive a batch. The first call waits 5 ms so a stop request is
         // observed promptly; further calls only drain what is already queued.
         for (int i = 0; i < 64; ++i) {
-            const network::ReceiveResult result =
-                receiver.receive(&datagram, &datagram_size, i == 0 ? 5 : 0, &error);
+            const int timeout_ms = i == 0 ? 5 : 0;
+            const std::uint8_t* datagram_data = nullptr;
+            std::size_t datagram_size = 0;
+            auto result = network::ReceiveResult::Timeout;
+#ifdef RTC_BROWSER_VIDEO
+            if (browser) {
+                const auto packet = browser->receive(std::chrono::milliseconds(timeout_ms));
+                if (!packet.empty()) {
+                    result = network::ReceiveResult::Data;
+                    datagram_data = packet.data();
+                    datagram_size = packet.size();
+                }
+            } else
+#endif
+            {
+                result = receiver->receive(&datagram, &datagram_size, timeout_ms, &error);
+                datagram_data = datagram.data();
+            }
             if (result == network::ReceiveResult::Timeout) {
                 break;
             }
@@ -205,10 +238,12 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 break;
             }
             const auto arrival_us = PlaybackClock::now_us();
-            last_rtp_activity_us_.store(arrival_us, std::memory_order_relaxed);
+            if (receiver) {
+                last_rtp_activity_us_.store(arrival_us, std::memory_order_relaxed);
+            }
             network::RtpHeader header;
             std::string parse_error;
-            if (!network::parse_rtp(datagram.data(), datagram_size, &header, &parse_error)) {
+            if (!network::parse_rtp(datagram_data, datagram_size, &header, &parse_error)) {
                 ++malformed;
                 if (malformed <= 3) {
                     std::fprintf(stderr, "[rtp] malformed datagram: %zu bytes, error=\"%s\"\n",
@@ -216,7 +251,16 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 }
                 continue;
             }
-            const std::span payload(datagram.data() + header.header_size, header.payload_size);
+#ifdef RTC_BROWSER_VIDEO
+            if (browser) {
+                if (!browser->accepts(header.payload_type, header.ssrc)) {
+                    ++foreign;
+                    continue;
+                }
+                last_rtp_activity_us_.store(arrival_us, std::memory_order_relaxed);
+            }
+#endif
+            const std::span payload(datagram_data + header.header_size, header.payload_size);
             if (audio_track) {
                 using Route = network::RtpPcmuTrack::Route;
                 const auto route = audio_track->route(header);
@@ -453,11 +497,11 @@ void RtcClient::rtp_loop(std::stop_token token) {
             }
         }
 
-        if (awaiting_idr_ssrc && !token.stop_requested() && !socket_failed &&
+        if (receiver && awaiting_idr_ssrc && !token.stop_requested() && !socket_failed &&
             feedback_limiter.allow(PlaybackClock::now_us())) {
             const auto feedback = network::encode_keyframe_feedback(
                 {network::FeedbackKind::Pli, config_.rtcp_feedback_ssrc, *awaiting_idr_ssrc});
-            if (receiver.send_to(config_.rtcp_feedback_host, config_.rtcp_feedback_port,
+            if (receiver->send_to(config_.rtcp_feedback_host, config_.rtcp_feedback_port,
                                  feedback, error)) {
                 std::printf("[rtcp] sent PLI media_ssrc=%08x\n",
                             static_cast<unsigned>(*awaiting_idr_ssrc));

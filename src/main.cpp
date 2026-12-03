@@ -6,6 +6,7 @@
 //
 // Optional flags (after the positional arguments):
 //   --rtp=PORT                receive H.264 over RTP on this UDP port instead of a file
+//   --webrtc=DIR              play browser H.264 using a fresh SDP exchange directory
 //   --webrtc-check=DIR        test a browser WebRTC connection and close it
 //   --webrtc-timeout-ms=N     total time to negotiate (default 30000)
 //   --jitter-capacity=N       jitter buffer capacity in packets (default 64)
@@ -48,7 +49,8 @@ int main(int argc, char** argv) {
     int frame_limit = 0;
     bool request_d3d11va = false;
     int adapter = -1;
-    std::string webrtc_check_dir;
+    std::string webrtc_dir;
+    [[maybe_unused]] bool webrtc_check = false;
     int webrtc_timeout_ms = 30000;
 
     rtc::RtcClient::Config config;
@@ -74,12 +76,13 @@ int main(int argc, char** argv) {
             config.pace_source = false;
         } else if (arg.rfind("--rtp=", 0) == 0) {
             config.rtp_port = std::atoi(arg.c_str() + std::strlen("--rtp="));
-        } else if (arg.starts_with("--webrtc-check=")) {
-            webrtc_check_dir = arg.substr(std::strlen("--webrtc-check="));
-            if (webrtc_check_dir.empty()) {
-                std::fprintf(stderr, "[app] --webrtc-check requires a fresh directory\n");
+        } else if (arg.starts_with("--webrtc=") || arg.starts_with("--webrtc-check=")) {
+            if (!webrtc_dir.empty() || arg.back() == '=') {
+                std::fprintf(stderr, "[app] specify one WebRTC mode with a fresh directory\n");
                 return EXIT_FAILURE;
             }
+            webrtc_check = arg.starts_with("--webrtc-check=");
+            webrtc_dir = arg.substr(arg.find('=') + 1);
         } else if (arg.starts_with("--webrtc-timeout-ms=")) {
             const auto* end = arg.data() + arg.size();
             const auto parsed = std::from_chars(arg.data() + std::strlen("--webrtc-timeout-ms="),
@@ -176,25 +179,16 @@ int main(int argc, char** argv) {
 
     config.display_frame_limit = frame_limit;
     config.screenshot_path = screenshot_path;
-    if (!webrtc_check_dir.empty()) {
-#ifdef RTC_BROWSER_VIDEO
-        if (config.rtp_port != 0) {
-            std::fprintf(stderr, "[app] WebRTC and --rtp are mutually exclusive\n");
-            return EXIT_FAILURE;
-        }
-        rtc::network::WebRtcReceiver receiver;
-        std::string error;
-        if (!receiver.connect(webrtc_check_dir, std::chrono::milliseconds(webrtc_timeout_ms), error)) {
-            std::fprintf(stderr, "[webrtc] %s\n", error.c_str());
-            return EXIT_FAILURE;
-        }
-        receiver.close();
-        return EXIT_SUCCESS;
-#else
+    if (!webrtc_dir.empty() && config.rtp_port != 0) {
+        std::fprintf(stderr, "[app] WebRTC and --rtp are mutually exclusive\n");
+        return EXIT_FAILURE;
+    }
+#ifndef RTC_BROWSER_VIDEO
+    if (!webrtc_dir.empty()) {
         std::fprintf(stderr, "[app] WebRTC requires an RTC_ENABLE_BROWSER_VIDEO build\n");
         return EXIT_FAILURE;
-#endif
     }
+#endif
     if (config.rtcp_feedback_port != 0 && config.rtp_port <= 0) {
         std::fprintf(stderr, "[app] --rtcp-pli requires --rtp\n");
         return EXIT_FAILURE;
@@ -227,10 +221,29 @@ int main(int argc, char** argv) {
                 rtc::codec::VideoDecoder::Mode::D3D11VA, adapter);
         };
     }
+#ifdef RTC_BROWSER_VIDEO
+    rtc::network::WebRtcReceiver browser;
+#endif
     rtc::RtcClient client;
     client.set_config(config);
 
     std::string error;
+#ifdef RTC_BROWSER_VIDEO
+    if (!webrtc_dir.empty()) {
+        if (!browser.connect(webrtc_dir, std::chrono::milliseconds(webrtc_timeout_ms), error)) {
+            std::fprintf(stderr, "[webrtc] %s\n", error.c_str());
+            return EXIT_FAILURE;
+        }
+        if (webrtc_check) {
+            browser.close();
+            return EXIT_SUCCESS;
+        }
+        if (!client.open_webrtc(browser, &error)) {
+            std::fprintf(stderr, "[app] %s\n", error.c_str());
+            return EXIT_FAILURE;
+        }
+    } else
+#endif
     if (config.rtp_port > 0) {
         if (!client.open_rtp(config.rtp_port, &error)) {
             std::fprintf(stderr, "[app] %s\n", error.c_str());

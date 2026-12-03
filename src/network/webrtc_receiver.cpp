@@ -1,10 +1,13 @@
 #include "network/webrtc_receiver.hpp"
 
+#include "common/bounded_queue.hpp"
+
 #include <rtc/peerconnection.hpp>
 #include <rtc/rtcpreceivingsession.hpp>
 #include <rtc/track.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -18,6 +21,27 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr int kVideoPayloadType = 96;
 constexpr std::size_t kMaxAnswerBytes = 64 * 1024;
+constexpr std::size_t kReceiveCapacity = 256;
+constexpr std::size_t kMaxRtpBytes = 65535;
+
+// Keep the upstream receiver's RTP/RTCP state on its incoming media thread.
+class RtcpSession final : public RtcpReceivingSession {
+public:
+    void incoming(message_vector& messages, const message_callback& send) override {
+        RtcpReceivingSession::incoming(messages, send);
+        if (keyframe_requested_.exchange(false, std::memory_order_relaxed)) {
+            RtcpReceivingSession::requestKeyframe(send);
+        }
+    }
+
+    bool requestKeyframe(const message_callback&) override {
+        keyframe_requested_.store(true, std::memory_order_relaxed);
+        return true;
+    }
+
+private:
+    std::atomic<bool> keyframe_requested_ = false;
+};
 
 bool wait_until(Clock::time_point deadline, const auto& ready) {
     while (Clock::now() < deadline) {
@@ -85,6 +109,10 @@ int video_payload_type(const Description& answer) {
 struct WebRtcReceiver::Session {
     PeerConnection peer;
     std::shared_ptr<Track> track;
+    std::shared_ptr<BoundedQueue<binary>> packets =
+        std::make_shared<BoundedQueue<binary>>(kReceiveCapacity);
+    binary current_packet;
+    std::vector<std::uint32_t> advertised_ssrcs;
     int payload_type = -1;
 };
 
@@ -108,7 +136,15 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         Description::Video video("video", Description::Direction::RecvOnly);
         video.addH264Codec(kVideoPayloadType);
         session_->track = peer.addTrack(video);
-        session_->track->setMediaHandler(std::make_shared<RtcpReceivingSession>());
+        session_->track->setMediaHandler(std::make_shared<RtcpSession>());
+        session_->track->onMessage(
+            [queue = std::weak_ptr(session_->packets)](binary packet) {
+                if (const auto packets = queue.lock();
+                    packets && !packet.empty() && packet.size() <= kMaxRtpBytes) {
+                    packets->push_drop_oldest(std::move(packet));
+                }
+            },
+            nullptr);
         peer.setLocalDescription();
 
         const auto deadline = Clock::now() + timeout;
@@ -141,7 +177,9 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         error = "invalid or unsupported SDP answer";
         auto answer = read_answer(answer_path);
         session_->payload_type = video_payload_type(answer);
+        session_->advertised_ssrcs = std::get<Description::Media*>(answer.media(0))->getSSRCs();
         peer.setRemoteDescription(std::move(answer));
+        std::cout << "[webrtc] answer accepted" << std::endl;
 
         error = "WebRTC connection timed out";
         if (!wait_until(deadline, [&] {
@@ -171,9 +209,42 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
     return false;
 }
 
+std::span<const std::uint8_t> WebRtcReceiver::receive(std::chrono::milliseconds timeout) {
+    auto& packet = session_->current_packet;
+    if (!session_->packets->try_pop(packet)) {
+        if (timeout.count() <= 0) {
+            return {};
+        }
+        std::this_thread::sleep_for(timeout);
+        if (!session_->packets->try_pop(packet)) {
+            return {};
+        }
+    }
+    return {reinterpret_cast<const std::uint8_t*>(packet.data()), packet.size()};
+}
+
+bool WebRtcReceiver::accepts(std::uint8_t payload_type, std::uint32_t ssrc) const {
+    const auto& advertised = session_->advertised_ssrcs;
+    return payload_type == session_->payload_type &&
+           (advertised.empty() || std::ranges::find(advertised, ssrc) != advertised.end());
+}
+
+bool WebRtcReceiver::disconnected() const {
+    const auto state = session_->peer.state();
+    return state == PeerConnection::State::Failed || state == PeerConnection::State::Closed ||
+           state == PeerConnection::State::Disconnected || session_->track->isClosed();
+}
+
+void WebRtcReceiver::request_keyframe() {
+    session_->track->requestKeyframe();
+}
+
 void WebRtcReceiver::close() {
     if (session_) {
+        session_->packets->close();
         session_->peer.close();
+        std::cout << "[webrtc] receive queue drops=" << session_->packets->dropped_count()
+                  << std::endl;
         session_.reset();
         std::cout << "[webrtc] peer closed" << std::endl;
     }
