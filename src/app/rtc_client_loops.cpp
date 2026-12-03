@@ -1,10 +1,12 @@
 #include "app/rtc_client.hpp"
 
+#include "audio/pcm_output.hpp"
 #include "codec/video_decoder.hpp"
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
 #include "network/rtcp_feedback.hpp"
 #include "network/rtp_packet.hpp"
+#include "network/rtp_pcmu_track.hpp"
 #include "network/rtp_source.hpp"
 #include "network/udp_receiver.hpp"
 
@@ -114,6 +116,24 @@ void RtcClient::rtp_loop(std::stop_token token) {
 
     network::JitterBuffer jitter(config_.jitter_capacity,
                                  static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
+    std::optional<network::RtpPcmuTrack> audio_track;
+    std::optional<network::PcmuBlock> pending_audio;
+    audio::PcmOutput audio_output;
+    std::uint64_t audio_backpressure = 0;
+    std::uint64_t audio_route_drops = 0;
+    if (config_.audio_track) {
+        audio_track.emplace(config_.audio_track->ssrc, config_.jitter_capacity,
+                            static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
+        if (!audio_output.open(error)) {
+            set_error(error);
+            std::fprintf(stderr, "[audio] %s\n", error.c_str());
+            packet_queue_->close();
+            frame_queue_->close();
+            return;
+        }
+        std::printf("[audio] WaveOut open, PCMU/8000 mono (ssrc=%u, muted=%d)\n",
+                    static_cast<unsigned>(config_.audio_track->ssrc), config_.mute_audio ? 1 : 0);
+    }
     network::H264Depacketizer depacketizer;
     network::RtpSource source;
     network::KeyframeFeedbackLimiter feedback_limiter;
@@ -166,6 +186,21 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 continue;
             }
             const std::span payload(datagram.data() + header.header_size, header.payload_size);
+            if (audio_track) {
+                using Route = network::RtpPcmuTrack::Route;
+                const auto route = audio_track->route(header);
+                if (route == Route::Audio) {
+                    audio_track->push(header, payload, arrival_us);
+                    continue;
+                }
+                if (route == Route::Ignore) {
+                    ++audio_route_drops;
+                    continue;
+                }
+            } else if (header.payload_type == network::kPcmuPayloadType) {
+                // Reserved static audio payload type, even with audio disabled.
+                continue;
+            }
             using Action = network::RtpSource::Action;
             const auto action = source.observe(header, payload, arrival_us);
             if (action == Action::Drop) {
@@ -250,6 +285,29 @@ void RtcClient::rtp_loop(std::stop_token token) {
         }
 
         const std::int64_t now_us = PlaybackClock::now_us();
+        for (int i = 0; audio_track && i < 8; ++i) {
+            if (!pending_audio) {
+                pending_audio = audio_track->pop_due(now_us);
+                if (!pending_audio) {
+                    break;
+                }
+            }
+            const auto result = audio_output.write(pending_audio->samples, config_.mute_audio, error);
+            if (result == audio::PcmOutput::Result::Error) {
+                set_error(error);
+                std::fprintf(stderr, "[audio] %s\n", error.c_str());
+                socket_failed = true;
+                break;
+            }
+            if (result == audio::PcmOutput::Result::Full) {
+                ++audio_backpressure;
+                break;  // Retry this block before draining more audio.
+            }
+            pending_audio.reset();
+        }
+        if (socket_failed) {
+            break;
+        }
         network::BufferedPacket buffered;
         while (jitter.pop_due(now_us, &buffered)) {
             const bool waiting_before = depacketizer.waiting_for_keyframe();
@@ -361,6 +419,37 @@ void RtcClient::rtp_loop(std::stop_token token) {
         }
     }
 
+    if (audio_track) {
+        if (!audio_output.close(error)) {
+            set_error(error);
+            std::fprintf(stderr, "[audio] %s\n", error.c_str());
+        } else {
+            std::printf("[audio] WaveOut closed\n");
+        }
+        const auto& network_stats = audio_track->jitter_stats();
+        const auto& decode = audio_track->stats();
+        const auto& output = audio_output.stats();
+        std::printf("[audio] packets=%llu decoded_blocks=%llu decoded_samples=%llu "
+                    "lost=%llu duplicates=%llu reordered=%llu overflow=%llu "
+                    "timestamp_discontinuities=%llu gap_samples=%llu invalid_payloads=%llu "
+                    "route_drops=%llu backpressure=%llu completed_blocks=%llu completed_samples=%llu "
+                    "cancelled_blocks=%llu played_pcm_peak=%d\n",
+                    static_cast<unsigned long long>(network_stats.received),
+                    static_cast<unsigned long long>(decode.decoded_blocks),
+                    static_cast<unsigned long long>(decode.decoded_samples),
+                    static_cast<unsigned long long>(network_stats.lost),
+                    static_cast<unsigned long long>(network_stats.duplicates),
+                    static_cast<unsigned long long>(network_stats.reordered),
+                    static_cast<unsigned long long>(network_stats.overflow_dropped),
+                    static_cast<unsigned long long>(decode.timestamp_discontinuities),
+                    static_cast<unsigned long long>(decode.timestamp_gap_samples),
+                    static_cast<unsigned long long>(decode.invalid_payloads),
+                    static_cast<unsigned long long>(audio_route_drops),
+                    static_cast<unsigned long long>(audio_backpressure),
+                    static_cast<unsigned long long>(output.completed_blocks),
+                    static_cast<unsigned long long>(output.completed_samples),
+                    static_cast<unsigned long long>(output.cancelled_blocks), output.completed_peak);
+    }
     rtp_received_ = jitter.stats().received;
     rtp_delivered_ = jitter.stats().delivered;
     rtp_lost_ = jitter.stats().lost;

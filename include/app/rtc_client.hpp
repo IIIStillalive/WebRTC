@@ -48,7 +48,7 @@ public:
     using RequestKeyframeCallback = std::function<void(std::uint32_t ssrc)>;
     using DecoderFactory = std::function<std::unique_ptr<codec::VideoDecoderBackend>()>;
 
-    // Reserved audio track metadata. RTP clocks are per track.
+    // Explicit audio track metadata. RTP clocks are per track.
     struct AudioTrack {
         std::uint32_t ssrc;
         std::uint8_t payload_type;
@@ -90,7 +90,8 @@ public:
         // Request callback runs on the RTP worker and must return promptly.
         RequestKeyframeCallback request_keyframe;
         DecoderFactory decoder_factory;
-        std::optional<AudioTrack> audio_track;  // Reserved for audio reception.
+        std::optional<AudioTrack> audio_track;
+        bool mute_audio = false;
         SenderClock sender_clock;
     };
 

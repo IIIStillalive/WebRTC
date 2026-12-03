@@ -12,6 +12,8 @@
 //   --rtcp-pli=IP:PORT        send RTCP picture-loss feedback to an explicit IPv4 endpoint
 //   --rtcp-sr-port=PORT       receive Sender Reports on a separate UDP socket
 //   --measure-latency         log sender-to-display estimates when clocks are synchronized
+//   --audio-ssrc=N            enable PCMU/8000 mono RTP on this SSRC
+//   --mute-audio              play zero PCM while keeping the audio device active
 //   --unpaced                 push packets without the media clock (queue stress)
 //   --pause-after=N           self-test: pause at displayed frame N
 //   --pause-ms=N              self-test: pause duration in milliseconds
@@ -19,6 +21,7 @@
 //   --frame-capacity=N        FrameQueue capacity
 
 #include "app/rtc_client.hpp"
+#include "network/rtp_pcmu_track.hpp"
 
 #include <charconv>
 #include <cstdio>
@@ -94,6 +97,18 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--measure-latency") {
             config.measure_latency = true;
+        } else if (arg.rfind("--audio-ssrc=", 0) == 0) {
+            std::uint32_t ssrc = 0;
+            const auto* end = arg.data() + arg.size();
+            const auto parsed = std::from_chars(arg.data() + std::strlen("--audio-ssrc="), end, ssrc);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr, "[app] invalid audio SSRC\n");
+                return EXIT_FAILURE;
+            }
+            config.audio_track = rtc::RtcClient::AudioTrack{
+                ssrc, rtc::network::kPcmuPayloadType, rtc::network::kPcmuSampleRate};
+        } else if (arg == "--mute-audio") {
+            config.mute_audio = true;
         } else if (arg.rfind("--pause-after=", 0) == 0) {
             config.pause_after_frame = std::atoi(arg.c_str() + std::strlen("--pause-after="));
         } else if (arg.rfind("--pause-ms=", 0) == 0) {
@@ -122,6 +137,10 @@ int main(int argc, char** argv) {
     }
     if (config.measure_latency && config.rtcp_sr_port == 0) {
         std::fprintf(stderr, "[app] --measure-latency requires --rtcp-sr-port\n");
+        return EXIT_FAILURE;
+    }
+    if ((config.audio_track && config.rtp_port <= 0) || (config.mute_audio && !config.audio_track)) {
+        std::fprintf(stderr, "[app] --audio-ssrc requires --rtp, and --mute-audio requires --audio-ssrc\n");
         return EXIT_FAILURE;
     }
 

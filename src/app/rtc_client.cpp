@@ -5,6 +5,7 @@
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
+#include "network/rtp_pcmu_track.hpp"
 #include "network/udp_receiver.hpp"
 
 #include <algorithm>
@@ -150,6 +151,12 @@ bool RtcClient::open_rtp(int port, std::string* error) {
     }
     if (port <= 0 || port > 65535) {
         *error = "RTP port out of range: " + std::to_string(port);
+        return false;
+    }
+    if (config_.audio_track &&
+        (config_.audio_track->payload_type != network::kPcmuPayloadType ||
+         config_.audio_track->clock_rate_hz != network::kPcmuSampleRate)) {
+        *error = "audio track requires PCMU/8000 (RTP payload type 0)";
         return false;
     }
 

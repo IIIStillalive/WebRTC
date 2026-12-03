@@ -37,6 +37,7 @@ add_executable(rtc_video_engine
     src/main.cpp
     src/app/rtc_client.cpp
     src/app/rtc_client_loops.cpp
+    src/audio/pcm_output.cpp
     src/codec/video_decoder.cpp
     src/codec/static_frame_decoder.cpp
     src/renderer/gl_renderer.cpp
@@ -56,6 +57,9 @@ target_link_libraries(rtc_video_engine PRIVATE
     Threads::Threads
     ${FFMPEG_LIBRARIES}
 )
+if(WIN32)
+    target_link_libraries(rtc_video_engine PRIVATE winmm)
+endif()
 
 if(MSVC)
     target_compile_options(rtc_video_engine PRIVATE /utf-8 /W4 /permissive-)
