@@ -1,0 +1,401 @@
+#include "app/rtc_client.hpp"
+
+#include "codec/video_decoder.hpp"
+#include "network/h264_depacketizer.hpp"
+#include "network/jitter_buffer.hpp"
+#include "network/rtp_packet.hpp"
+#include "network/udp_receiver.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <exception>
+#include <utility>
+#include <vector>
+
+namespace rtc {
+
+namespace {
+
+std::int64_t ticks_to_us(std::int64_t ticks, AVRational time_base) {
+    if (ticks == AV_NOPTS_VALUE || time_base.num == 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(static_cast<double>(ticks) * av_q2d(time_base) * 1'000'000.0);
+}
+
+void sleep_briefly() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
+}  // namespace
+
+void RtcClient::source_loop(std::stop_token token) {
+    AvPacketPtr packet = make_av_packet();
+    bool anchor_recorded = false;
+
+    while (!token.stop_requested()) {
+        if (clock_.paused()) {
+            sleep_briefly();
+            continue;
+        }
+
+        const int read_result = av_read_frame(format_.get(), packet.get());
+        if (read_result < 0) {
+            break;  // end of file
+        }
+
+        if (packet->stream_index != video_stream_index_) {
+            av_packet_unref(packet.get());
+            continue;
+        }
+
+        const std::int64_t dts_us =
+            ticks_to_us(packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts, time_base_);
+
+        // The first packet anchors the media clock (used by producer and renderer).
+        // In unpaced (stress-test) mode packets are pushed as fast as possible.
+        if (config_.pace_source) {
+            clock_.start(dts_us);
+            if (!anchor_recorded) {
+                anchor_recorded = true;
+                stream_anchor_wall_us_.store(clock_.start_wall_us(),
+                                            std::memory_order_relaxed);
+            }
+            wait_until_due(dts_us, token);
+        }
+
+        EncodedPacket encoded;
+        encoded.data.assign(packet->data, packet->data + packet->size);
+        encoded.pts = packet->pts;
+        encoded.dts = packet->dts;
+        encoded.duration = packet->duration;
+        encoded.keyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+        av_packet_unref(packet.get());
+
+        packets_read_.fetch_add(1, std::memory_order_relaxed);
+
+        // Never block indefinitely on a full queue: stay responsive to stop().
+        while (!token.stop_requested() && !clock_.paused()) {
+            if (packet_queue_->try_push_for(std::move(encoded), std::chrono::milliseconds(20))) {
+                const std::size_t depth = packet_queue_->size();
+                if (depth > packet_queue_max_.load(std::memory_order_relaxed)) {
+                    packet_queue_max_.store(depth, std::memory_order_relaxed);
+                }
+                break;
+            }
+            if (packet_queue_->closed()) {
+                break;
+            }
+            // Timed out because the decoder is behind: retry with the same object.
+            // try_push_for only moves on success, so `encoded` is still intact.
+        }
+    }
+
+    packet_queue_->close();
+}
+
+void RtcClient::rtp_loop(std::stop_token token) {
+    if (!rtp_receiver_ || !rtp_receiver_->is_open()) {
+        const std::string message = "RTP receiver is not bound";
+        std::fprintf(stderr, "[rtp] %s\n", message.c_str());
+        set_error(message);
+        packet_queue_->close();
+        frame_queue_->close();
+        return;
+    }
+    network::UdpReceiver& receiver = *rtp_receiver_;
+    std::string error;
+    std::printf("[rtp] listening on udp://0.0.0.0:%d (jitter=%zu packets, delay=%d ms)\n",
+                rtp_port_, config_.jitter_capacity, config_.jitter_delay_ms);
+
+    network::JitterBuffer jitter(config_.jitter_capacity,
+                                 static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
+    network::H264Depacketizer depacketizer;
+    std::vector<std::uint8_t> datagram;
+    std::size_t datagram_size = 0;
+    std::uint64_t malformed = 0;
+    std::uint64_t queue_drops = 0;
+    std::uint64_t foreign = 0;
+    std::uint32_t stream_ssrc = 0;
+    std::uint8_t stream_payload_type = 0;
+    bool stream_latched = false;
+    bool clock_anchored = false;
+    bool socket_failed = false;
+    auto rate_window_start = std::chrono::steady_clock::now();
+    std::uint64_t rate_last_received = 0;
+
+    while (!token.stop_requested() && !packet_queue_->closed() && !socket_failed) {
+        // Receive a batch. The first call waits 5 ms so a stop request is
+        // observed promptly; further calls only drain what is already queued.
+        for (int i = 0; i < 64; ++i) {
+            const network::ReceiveResult result =
+                receiver.receive(&datagram, &datagram_size, i == 0 ? 5 : 0, &error);
+            if (result == network::ReceiveResult::Timeout) {
+                break;
+            }
+            if (result == network::ReceiveResult::Error) {
+                std::fprintf(stderr, "[rtp] %s\n", error.c_str());
+                set_error(error);  // a socket failure is a worker failure (exit 2)
+                socket_failed = true;
+                break;
+            }
+            last_rtp_activity_us_.store(PlaybackClock::now_us(),
+                                        std::memory_order_relaxed);
+            network::RtpHeader header;
+            std::string parse_error;
+            if (!network::parse_rtp(datagram.data(), datagram_size, &header, &parse_error)) {
+                ++malformed;
+                if (malformed <= 3) {
+                    std::fprintf(stderr, "[rtp] malformed datagram: %zu bytes, error=\"%s\"\n",
+                                 datagram_size, parse_error.c_str());
+                }
+                continue;
+            }
+            // Latch the first stream's identity. A foreign SSRC or payload type
+            // (another sender, RTCP muxed on the same port) must not share this
+            // stream's sequence space or terminate its access units.
+            if (!stream_latched) {
+                stream_ssrc = header.ssrc;
+                stream_payload_type = header.payload_type;
+                stream_latched = true;
+            } else if (header.ssrc != stream_ssrc ||
+                       header.payload_type != stream_payload_type) {
+                ++foreign;
+                continue;
+            }
+            jitter.push(header, datagram.data() + header.header_size, header.payload_size,
+                        PlaybackClock::now_us());
+        }
+        if (socket_failed) {
+            break;
+        }
+
+        const std::int64_t now_us = PlaybackClock::now_us();
+        network::BufferedPacket buffered;
+        while (jitter.pop_due(now_us, &buffered)) {
+            const bool waiting_before = depacketizer.waiting_for_keyframe();
+            network::H264AccessUnit access_unit;
+            const bool delivered = depacketizer.push(buffered.header, buffered.payload.data(),
+                                                     buffered.payload.size(), &access_unit);
+            if (!waiting_before && depacketizer.waiting_for_keyframe()) {
+                std::printf("[rtp] loss detected at seq %u; waiting for IDR\n",
+                            static_cast<unsigned>(buffered.header.sequence));
+                if (config_.request_keyframe) {
+                    try {
+                        config_.request_keyframe(buffered.header.ssrc);
+                    } catch (const std::exception& exception) {
+                        set_error(std::string("keyframe request failed: ") + exception.what());
+                        socket_failed = true;
+                        break;
+                    } catch (...) {
+                        set_error("keyframe request failed");
+                        socket_failed = true;
+                        break;
+                    }
+                }
+            } else if (waiting_before && !depacketizer.waiting_for_keyframe()) {
+                std::printf("[rtp] IDR received at seq %u; resuming\n",
+                            static_cast<unsigned>(buffered.header.sequence));
+            }
+            if (!delivered) {
+                continue;
+            }
+            if (!clock_anchored) {
+                clock_.start(
+                    ticks_to_us(static_cast<std::int64_t>(access_unit.rtp_timestamp), time_base_));
+                stream_anchor_wall_us_.store(clock_.start_wall_us(),
+                                            std::memory_order_relaxed);
+                clock_anchored = true;
+            }
+
+            EncodedPacket encoded;
+            encoded.data = std::move(access_unit.data);
+            encoded.pts = static_cast<std::int64_t>(access_unit.rtp_timestamp);
+            encoded.dts = encoded.pts;
+            encoded.keyframe = access_unit.keyframe;
+
+            // The network thread must stay responsive: bounded retry, then drop
+            // the AU rather than blocking receive indefinitely.
+            bool pushed = false;
+            for (int attempt = 0; attempt < 8 && !token.stop_requested(); ++attempt) {
+                if (packet_queue_->try_push_for(std::move(encoded), std::chrono::milliseconds(5))) {
+                    pushed = true;
+                    break;
+                }
+                if (packet_queue_->closed()) {
+                    break;
+                }
+            }
+            if (pushed) {
+                packets_read_.fetch_add(1, std::memory_order_relaxed);
+                const std::size_t depth = packet_queue_->size();
+                if (depth > packet_queue_max_.load(std::memory_order_relaxed)) {
+                    packet_queue_max_.store(depth, std::memory_order_relaxed);
+                }
+            } else {
+                ++queue_drops;
+            }
+        }
+
+        // Per-second receive diagnostics: exposes socket overflow (burst loss)
+        // and packet-queue backpressure while the stream is live.
+        const auto rate_now = std::chrono::steady_clock::now();
+        const auto rate_elapsed = rate_now - rate_window_start;
+        if (rate_elapsed >= std::chrono::seconds(1)) {
+            const network::JitterStats jitter_stats = jitter.stats();
+            const double rate_seconds =
+                std::chrono::duration<double>(rate_elapsed).count();
+            std::printf("[rtp] rate=%.0f pkt/s received=%llu delivered=%llu lost=%llu "
+                        "overflow=%llu aus=%llu jitter_depth=%zu packet_queue=%zu\n",
+                        static_cast<double>(jitter_stats.received - rate_last_received) /
+                            rate_seconds,
+                        static_cast<unsigned long long>(jitter_stats.received),
+                        static_cast<unsigned long long>(jitter_stats.delivered),
+                        static_cast<unsigned long long>(jitter_stats.lost),
+                        static_cast<unsigned long long>(jitter_stats.overflow_dropped),
+                        static_cast<unsigned long long>(depacketizer.stats().access_units),
+                        jitter.size(), packet_queue_->size());
+            rate_window_start = rate_now;
+            rate_last_received = jitter_stats.received;
+        }
+    }
+
+    rtp_received_ = jitter.stats().received;
+    rtp_delivered_ = jitter.stats().delivered;
+    rtp_lost_ = jitter.stats().lost;
+    rtp_duplicates_ = jitter.stats().duplicates;
+    rtp_reordered_ = jitter.stats().reordered;
+    rtp_access_units_ = depacketizer.stats().access_units;
+    rtp_dropped_access_units_ = depacketizer.stats().dropped_access_units;
+    rtp_malformed_ = malformed + depacketizer.stats().malformed_packets;
+    rtp_malformed_datagrams_ = malformed;
+    rtp_overflow_dropped_ = jitter.stats().overflow_dropped;
+    rtp_foreign_packets_ = foreign;
+    rtp_queue_drops_ = queue_drops;
+    rtp_keyframe_waits_ = depacketizer.stats().keyframe_waits;
+
+    std::printf("[rtp] received=%llu delivered=%llu lost=%llu duplicates=%llu reordered=%llu "
+                "aus=%llu dropped_aus=%llu malformed=%llu (rtp_parse=%llu depacketizer=%llu) "
+                "keyframe_waits=%llu queue_drops=%llu overflow_dropped=%llu foreign=%llu\n",
+                static_cast<unsigned long long>(rtp_received_),
+                static_cast<unsigned long long>(rtp_delivered_),
+                static_cast<unsigned long long>(rtp_lost_),
+                static_cast<unsigned long long>(rtp_duplicates_),
+                static_cast<unsigned long long>(rtp_reordered_),
+                static_cast<unsigned long long>(rtp_access_units_),
+                static_cast<unsigned long long>(rtp_dropped_access_units_),
+                static_cast<unsigned long long>(rtp_malformed_),
+                static_cast<unsigned long long>(rtp_malformed_datagrams_),
+                static_cast<unsigned long long>(rtp_malformed_ - rtp_malformed_datagrams_),
+                static_cast<unsigned long long>(rtp_keyframe_waits_),
+                static_cast<unsigned long long>(rtp_queue_drops_),
+                static_cast<unsigned long long>(rtp_overflow_dropped_),
+                static_cast<unsigned long long>(rtp_foreign_packets_));
+
+    packet_queue_->close();
+}
+
+void RtcClient::decoder_loop(std::stop_token token) {
+    std::unique_ptr<codec::VideoDecoderBackend> decoder;
+    std::string error;
+    try {
+        decoder = config_.decoder_factory ? config_.decoder_factory()
+                                          : std::make_unique<codec::VideoDecoder>();
+        if (!decoder) {
+            error = "decoder factory returned no decoder";
+        }
+    } catch (const std::exception& exception) {
+        error = std::string("decoder factory failed: ") + exception.what();
+    } catch (...) {
+        error = "decoder factory failed";
+    }
+    if (!decoder || !decoder->open(*codec_parameters_, time_base_, &error)) {
+        set_error(error);
+        std::fprintf(stderr, "[decoder] open failed: %s\n", error.c_str());
+        packet_queue_->close();
+        frame_queue_->close();
+        return;
+    }
+
+    const auto sink = [this](VideoFrame&& frame) {
+        frames_decoded_.fetch_add(1, std::memory_order_relaxed);
+        if (frames_decoded_.load(std::memory_order_relaxed) == 1) {
+            std::printf("[decoder] first frame decoded %dx%d\n", frame.width(), frame.height());
+        }
+        frame_queue_->push_drop_oldest(std::move(frame));
+        const std::size_t depth = frame_queue_->size();
+        if (depth > frame_queue_max_.load(std::memory_order_relaxed)) {
+            frame_queue_max_.store(depth, std::memory_order_relaxed);
+        }
+    };
+
+    EncodedPacket packet;
+    auto stats_window_start = std::chrono::steady_clock::now();
+    std::uint64_t window_samples = 0;
+    std::uint64_t window_decode_us = 0;
+    std::uint64_t window_frames = frames_decoded_.load(std::memory_order_relaxed);
+
+    while (!token.stop_requested() && packet_queue_->pop(packet)) {
+        const auto decode_start = std::chrono::steady_clock::now();
+        const auto status = decoder->decode_checked(packet, sink, &error);
+        const std::uint64_t decode_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - decode_start)
+                .count());
+        decode_total_us_.fetch_add(decode_us, std::memory_order_relaxed);
+        decode_samples_.fetch_add(1, std::memory_order_relaxed);
+        ++window_samples;
+        window_decode_us += decode_us;
+
+        if (status == codec::VideoDecoderBackend::DecodeStatus::Dropped) {
+            // A corrupt or rejected AU must not kill the pipeline: count it and
+            // keep going. Under a burst this can repeat, so rate-limit the log.
+            const std::uint64_t total =
+                decoder_dropped_packets_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (total <= 5 || total % 100 == 0) {
+                std::fprintf(stderr, "[decoder] dropped AU (%llu total): %s\n",
+                             static_cast<unsigned long long>(total), error.c_str());
+            }
+        } else if (status == codec::VideoDecoderBackend::DecodeStatus::Fatal) {
+            set_error(error);
+            std::fprintf(stderr, "[decoder] %s\n", error.c_str());
+            break;
+        }
+
+        if (decoder->resolution_changed()) {
+            std::printf("[decoder] resolution changed to %dx%d\n", decoder->last_width(),
+                        decoder->last_height());
+        }
+
+        // Per-second decoder throughput (output frames, not input AUs).
+        const auto stats_now = std::chrono::steady_clock::now();
+        const auto stats_elapsed = stats_now - stats_window_start;
+        if (stats_elapsed >= std::chrono::seconds(1)) {
+            const double seconds = std::chrono::duration<double>(stats_elapsed).count();
+            const std::uint64_t frames_now =
+                frames_decoded_.load(std::memory_order_relaxed);
+            const double fps = static_cast<double>(frames_now - window_frames) / seconds;
+            const double avg_ms =
+                window_samples > 0 ? window_decode_us / (1000.0 * window_samples) : 0.0;
+            std::printf("[decode] fps=%.1f avg=%.2fms queue=%zu dropped_aus=%llu\n", fps,
+                        avg_ms, packet_queue_->size(),
+                        static_cast<unsigned long long>(
+                            decoder_dropped_packets_.load(std::memory_order_relaxed)));
+            stats_window_start = stats_now;
+            window_samples = 0;
+            window_decode_us = 0;
+            window_frames = frames_now;
+        }
+    }
+
+    if (!token.stop_requested()) {
+        std::string flush_error;
+        if (!decoder->flush(sink, &flush_error)) {
+            std::fprintf(stderr, "[decoder] flush failed: %s\n", flush_error.c_str());
+        }
+    }
+
+    frame_queue_->close();
+}
+
+}  // namespace rtc

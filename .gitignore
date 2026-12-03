@@ -1,0 +1,9 @@
+/build/
+/build-*/
+/out/
+/.vs/
+/temp/*
+!/temp/build.bat
+!/temp/configure.bat
+/CMakeUserPresets.json
+*.user
