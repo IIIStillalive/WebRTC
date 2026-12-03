@@ -1,6 +1,7 @@
 #include "common/bounded_queue.hpp"
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
+#include "network/rtcp_feedback.hpp"
 #include "network/rtp_source.hpp"
 
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -94,6 +96,41 @@ void jitter_overflow() {
     const auto& stats = jitter.stats();
     check(jitter.empty() && stats.received == 6 && stats.delivered == 4);
     check(stats.overflow_dropped == 1 && stats.lost == 1 && stats.duplicates == 1);
+}
+
+void rtcp_feedback() {
+    constexpr std::uint32_t sender = 0x12345678;
+    constexpr std::uint32_t target = 0x90abcdef;
+    const auto pli = encode_keyframe_feedback({FeedbackKind::Pli, sender, target});
+    const auto fir = encode_keyframe_feedback({FeedbackKind::Fir, sender, target, 255});
+    check(pli == std::vector<std::uint8_t>{0x81, 206, 0, 2, 0x12, 0x34, 0x56, 0x78,
+                                          0x90, 0xab, 0xcd, 0xef});
+    check(fir == std::vector<std::uint8_t>{0x84, 206, 0, 4, 0x12, 0x34, 0x56, 0x78,
+                                          0, 0, 0, 0, 0x90, 0xab, 0xcd, 0xef, 255, 0, 0, 0});
+    const auto parsed_pli = parse_keyframe_feedback(pli);
+    const auto parsed_fir = parse_keyframe_feedback(fir);
+    check(parsed_pli && parsed_pli->kind == FeedbackKind::Pli &&
+          parsed_pli->sender_ssrc == sender && parsed_pli->media_ssrc == target);
+    check(parsed_fir && parsed_fir->kind == FeedbackKind::Fir &&
+          parsed_fir->sender_ssrc == sender && parsed_fir->media_ssrc == target &&
+          parsed_fir->fir_sequence == 255);
+    auto malformed = fir;
+    malformed[8] = 1;
+    check(!parse_keyframe_feedback(malformed));
+    malformed = pli;
+    malformed[0] = 0xa1;  // Padding is outside the standalone format.
+    check(!parse_keyframe_feedback(malformed));
+    check(!parse_keyframe_feedback(std::span(fir).first(19)));
+    malformed = pli;
+    malformed[3] = 4;
+    check(!parse_keyframe_feedback(malformed));
+
+    KeyframeFeedbackLimiter limiter;
+    check(limiter.allow(0));
+    check(!limiter.allow(499999));
+    check(limiter.allow(500000));
+    check(!limiter.allow(500001));
+    check(limiter.allow(1000000));
 }
 
 void rtp_restart() {
@@ -222,6 +259,7 @@ int main(int argc, char** argv) {
         {"jitter_order", jitter_order}, {"jitter_startup_wrap", jitter_startup_wrap},
         {"jitter_overflow", jitter_overflow},
         {"rtp_restart", rtp_restart},
+        {"rtcp_feedback", rtcp_feedback},
         {"h264_assembly", h264_assembly}, {"h264_recovery", h264_recovery},
         {"queue_close", queue_close},
     };
