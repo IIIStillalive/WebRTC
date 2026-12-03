@@ -45,3 +45,30 @@ cmake --build build-ninja/t08-upstream --target datachannel-media-receiver
 源码固定为 `6b1e2e620f1e37f0eafeee702eaea0043cb305fd`。上游源码、构建产物和实验依赖位于 Git 忽略的构建目录。
 
 MSVC 14.52 x64、CMake 4.4、OpenSSL 3.0.12 下，Release 构建退出码为 0，生成 `build-ninja/t08-upstream/examples/media-receiver/media-receiver.exe`。本机日志为 `temp/t08-build-retry.log`。
+
+### 运行与结果
+
+从仓库根目录在两个终端分别运行以下命令。第一个终端提供上游 HTML，第二个终端启动接收端。
+
+```bat
+python -m http.server 8765 --bind 127.0.0.1 --directory build-ninja/t08-libdatachannel/examples/media-receiver
+```
+
+```bat
+set "PATH=G:\WebRTC\build-ninja\t08-upstream;G:\anaconda3\Library\bin;%PATH%"
+build-ninja\t08-upstream\examples\media-receiver\media-receiver.exe
+```
+
+在 Edge 打开本机端口 8765 的 `/main.html`，粘贴接收端打印的 JSON offer，点击 Submit 并允许测试摄像头。等页面生成 answer 后，将 JSON 粘贴回接收端。交换 SDP 前启动本机 UDP 5000 端口的监听器，按协商 PT 检查 RTP 头与时间戳。结束时向接收端输入一个字符。
+
+2026-12-03 在本机运行 `python temp/t08-browser.py`，由 Playwright 1.65.3 启动 Edge 158.0.4370.45，使用虚拟摄像头和原版上游页面。脚本自动交换 SDP，并检查浏览器统计与回环 UDP 收包。日志 `temp/t08-browser.log` 记录了以下结果。
+
+| 检查 | 实测 |
+| --- | --- |
+| Edge 连接、ICE、DTLS | 均为 `connected`，候选对为 `host → host` |
+| H.264 发送 | `video/H264`，Edge 统计已编码 67 帧 |
+| 官方接收端 | `connected`，向 `127.0.0.1:5000` 转发的 RTP 中测得 120 包，PT 96，67 个不同时间戳，66 包的 marker 置位 |
+| 退出 | 自动化脚本和官方接收端的退出码均为 0 |
+| 项目回归 | `cmake --build build-ninja/t07-nmake` 后运行 `ctest --test-dir build-ninja/t07-nmake --output-on-failure`，12/12 通过，退出码 0。日志为 `temp/t08-ctest.log` |
+
+此次实验验证到官方示例的 RTP 输出。T09 验收本项目内的解码与显示，T10 验收跨网直连和 TURN 中继。
