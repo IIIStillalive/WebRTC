@@ -1,3 +1,4 @@
+#include "common/av_sync.hpp"
 #include "common/bounded_queue.hpp"
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
@@ -98,6 +99,27 @@ void jitter_overflow() {
     const auto& stats = jitter.stats();
     check(jitter.empty() && stats.received == 6 && stats.delivered == 4);
     check(stats.overflow_dropped == 1 && stats.lost == 1 && stats.duplicates == 1);
+}
+
+void av_sync_policy() {
+    using rtc::AudioPlayhead;
+    using rtc::schedule_video;
+    using rtc::VideoSyncAction;
+    constexpr AudioPlayhead clock{1'000'000, 500'000};
+    const auto early = schedule_video(1'040'000, clock, 520'000, true);
+    check(early && early->action == VideoSyncAction::Wait && early->skew_us == 20'000);
+    const auto on_time = schedule_video(1'020'000, clock, 520'000, true);
+    check(on_time && on_time->action == VideoSyncAction::Display && on_time->skew_us == 0);
+    const auto late = schedule_video(950'000, clock, 520'000, true);
+    check(late && late->action == VideoSyncAction::Drop && late->skew_us == -70'000);
+    const auto last_frame = schedule_video(950'000, clock, 520'000, false);
+    check(last_frame && last_frame->action == VideoSyncAction::Display);
+
+    check(!schedule_video(1'000'000, std::nullopt, 520'000, true));
+    check(!schedule_video(1'110'000, clock, 610'000, true));
+    check(!schedule_video(4'000'000, clock, 520'000, true));
+    const auto resumed = schedule_video(4'000'000, AudioPlayhead{3'990'000, 700'000}, 710'000, true);
+    check(resumed && resumed->action == VideoSyncAction::Display && resumed->skew_us == 0);
 }
 
 void rtp_pcmu_track() {
@@ -347,6 +369,7 @@ int main(int argc, char** argv) {
         {"rtcp_feedback", rtcp_feedback},
         {"rtcp_sender_report", rtcp_sender_report},
         {"rtp_pcmu_track", rtp_pcmu_track},
+        {"av_sync_policy", av_sync_policy},
         {"h264_assembly", h264_assembly}, {"h264_recovery", h264_recovery},
         {"queue_close", queue_close},
     };

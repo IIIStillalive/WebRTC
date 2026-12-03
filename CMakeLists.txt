@@ -144,6 +144,7 @@ if(BUILD_TESTING)
     foreach(test_case IN ITEMS jitter_order jitter_startup_wrap jitter_overflow rtp_restart rtcp_feedback
                                rtcp_sender_report
                                rtp_pcmu_track
+                               av_sync_policy
                                h264_assembly h264_recovery queue_close)
         add_test(NAME ${test_case} COMMAND rtc_unit_tests ${test_case})
         set_tests_properties(${test_case} PROPERTIES TIMEOUT 10)
