@@ -64,11 +64,35 @@ std::pair<std::string, std::uint16_t> parse_ice_endpoint(std::string_view url,
     return {std::string(host), port};
 }
 
-Configuration ice_configuration() {
+Configuration ice_configuration(std::string& error) {
     Configuration config;
+    error = "invalid RTC_WEBRTC_STUN_URL (expected stun:host[:port])";
     if (const auto stun = env_value("RTC_WEBRTC_STUN_URL"); !stun.empty()) {
         auto [host, port] = parse_ice_endpoint(stun, "stun:");
         config.iceServers.emplace_back(std::move(host), port);
+    }
+
+    error = "invalid RTC_WEBRTC_ICE_POLICY (expected all or relay)";
+    const auto policy = env_value("RTC_WEBRTC_ICE_POLICY");
+    if (policy == "relay") {
+        config.iceTransportPolicy = TransportPolicy::Relay;
+    } else if (!policy.empty() && policy != "all") {
+        throw std::invalid_argument(error);
+    }
+
+    error = "TURN requires turn:host[:port], username and password";
+    const auto turn = env_value("RTC_WEBRTC_TURN_URL");
+    auto username = env_value("RTC_WEBRTC_TURN_USERNAME");
+    auto password = env_value("RTC_WEBRTC_TURN_PASSWORD");
+    if (!turn.empty()) {
+        if (username.empty() || password.empty()) {
+            throw std::invalid_argument(error);
+        }
+        auto [host, port] = parse_ice_endpoint(turn, "turn:");
+        config.iceServers.emplace_back(std::move(host), port, std::move(username), std::move(password),
+                                       IceServer::RelayType::TurnUdp);
+    } else if (!username.empty() || !password.empty() || config.iceTransportPolicy == TransportPolicy::Relay) {
+        throw std::invalid_argument(error);
     }
     return config;
 }
@@ -177,8 +201,8 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         return false;
     }
     try {
-        error = "invalid RTC_WEBRTC_STUN_URL (expected stun:host[:port])";
-        auto config = ice_configuration();
+        auto config = ice_configuration(error);
+        const bool relay_required = config.iceTransportPolicy == TransportPolicy::Relay;
         error = "could not create a fresh signaling directory";
         if (!std::filesystem::create_directory(directory)) {
             return false;
@@ -217,8 +241,15 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         const auto reflexive = std::ranges::count_if(candidates, [](const Candidate& candidate) {
             return candidate.type() == Candidate::Type::ServerReflexive;
         });
+        const auto relayed = std::ranges::count_if(candidates, [](const Candidate& candidate) {
+            return candidate.type() == Candidate::Type::Relayed;
+        });
         std::cout << "[webrtc] ICE candidates=" << candidates.size()
-                  << " server-reflexive=" << reflexive << std::endl;
+                  << " server-reflexive=" << reflexive << " relay=" << relayed << std::endl;
+        if (relay_required && relayed == 0) {
+            error = "TURN did not provide a relay candidate";
+            throw std::runtime_error(error);
+        }
         std::ofstream output(directory / "offer.tmp", std::ios::binary);
         output << offer->generateSdp();
         output.close();
@@ -243,7 +274,9 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         error = "WebRTC connection timed out";
         if (!wait_until(deadline, [&] {
                 const auto state = peer.state();
-                return state == PeerConnection::State::Connected ||
+                const bool nominated = !relay_required ||
+                    peer.iceState() == PeerConnection::IceState::Completed;
+                return (state == PeerConnection::State::Connected && nominated) ||
                        state == PeerConnection::State::Failed ||
                        state == PeerConnection::State::Closed;
             })) {
@@ -254,6 +287,10 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         Candidate remote;
         if (peer.state() != PeerConnection::State::Connected ||
             !peer.getSelectedCandidatePair(&local, &remote)) {
+            throw std::runtime_error(error);
+        }
+        if (relay_required && local.type() != Candidate::Type::Relayed) {
+            error = "selected local ICE candidate is not a relay";
             throw std::runtime_error(error);
         }
         error.clear();
