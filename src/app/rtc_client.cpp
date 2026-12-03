@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <fstream>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -162,6 +164,17 @@ bool RtcClient::open_rtp(int port, std::string* error) {
         rtp_receiver_.reset();
         return false;
     }
+    if (config_.rtcp_sr_port != 0) {
+        rtcp_receiver_ = std::make_unique<network::UdpReceiver>();
+        if (config_.rtcp_sr_port == port || !rtcp_receiver_->open(config_.rtcp_sr_port, error)) {
+            *error = config_.rtcp_sr_port == port ? "RTCP SR port must differ from RTP port"
+                                                  : "RTCP SR bind: " + *error;
+            rtcp_receiver_.reset();
+            rtp_receiver_.reset();
+            rtp_mode_ = false;
+            return false;
+        }
+    }
 
     // H.264 without extradata: the decoder configures itself from the in-band
     // SPS/PPS the sender prepends to the first IDR access unit.
@@ -284,6 +297,57 @@ void RtcClient::capture_screenshot(const std::string& path) const {
     }
 }
 
+void RtcClient::record_rtp_latency(const VideoFrame& frame) {
+    if (!config_.measure_latency || frame.pts() < 0 ||
+        frame.pts() > std::numeric_limits<std::uint32_t>::max()) {
+        return;
+    }
+    const auto now_us = PlaybackClock::now_us();
+    if (last_latency_attempt_us_ != 0 && now_us - last_latency_attempt_us_ < 1'000'000) {
+        return;
+    }
+    last_latency_attempt_us_ = now_us;
+    const auto rtp_timestamp = static_cast<std::uint32_t>(frame.pts());
+    const auto displayed_at = std::chrono::system_clock::now();
+    std::optional<std::uint32_t> ssrc;
+    std::optional<std::chrono::system_clock::time_point> sender_time;
+    {
+        std::lock_guard lock(sender_clock_mutex_);
+        if (frame.stream_generation() != sender_clock_generation_) {
+            return;
+        }
+        ssrc = sender_clock_ssrc_;
+        if (!config_.sender_clock && last_sr_arrival_us_ != 0 &&
+            now_us - last_sr_arrival_us_ <= 3'000'000) {
+            sender_time = sender_clock_.map(rtp_timestamp);
+        }
+    }
+    if (ssrc && config_.sender_clock) {
+        try {
+            sender_time = config_.sender_clock(*ssrc, rtp_timestamp);
+        } catch (const std::exception& exception) {
+            std::fprintf(stderr, "[latency] sender clock callback failed: %s\n", exception.what());
+            return;
+        } catch (...) {
+            std::fprintf(stderr, "[latency] sender clock callback failed\n");
+            return;
+        }
+    }
+    if (!sender_time || frame.stream_generation() != stream_generation_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto display_epoch = std::chrono::floor<std::chrono::microseconds>(displayed_at).time_since_epoch();
+    const auto latency_us = display_epoch -
+                            std::chrono::floor<std::chrono::microseconds>(*sender_time).time_since_epoch();
+    const double latency_ms = latency_us.count() / 1000.0;
+    latency_sum_ms_ += latency_ms;
+    ++latency_samples_;
+    std::printf("[latency] sender_to_display_ms=%.3f rtp_ts=%u display_unix_us=%lld "
+                "(assumes synchronized clocks)\n",
+                latency_ms, static_cast<unsigned>(rtp_timestamp),
+                static_cast<long long>(display_epoch.count()));
+}
+
 void RtcClient::print_summary() const {
     if (rtp_mode_) {
         std::printf("[stats] rtp received=%llu delivered=%llu lost=%llu duplicates=%llu "
@@ -304,6 +368,15 @@ void RtcClient::print_summary() const {
                     static_cast<unsigned long long>(rtp_queue_drops_),
                     static_cast<unsigned long long>(rtp_overflow_dropped_),
                     static_cast<unsigned long long>(rtp_foreign_packets_));
+    }
+    if (config_.measure_latency) {
+        if (latency_samples_ == 0) {
+            std::printf("[stats] latency_samples=0 (sender time unavailable)\n");
+        } else {
+            std::printf("[stats] latency_samples=%llu avg_sender_to_display_ms=%.3f\n",
+                        static_cast<unsigned long long>(latency_samples_),
+                        latency_sum_ms_ / latency_samples_);
+        }
     }
     std::printf(
         "[stats] packets=%llu frames_decoded=%llu frames_displayed=%llu "
@@ -564,6 +637,9 @@ int RtcClient::run() {
                 last_display_wall_us_.store(display_wall, std::memory_order_relaxed);
                 renderer_.draw();
                 glfwSwapBuffers(window_);
+                if (rtp_mode_) {
+                    record_rtp_latency(pending);
+                }
                 if (pending.stream_generation() != displayed_generation) {
                     displayed_generation = pending.stream_generation();
                     std::printf("[render] stream generation=%llu first frame displayed\n",

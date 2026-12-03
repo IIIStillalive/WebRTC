@@ -5,6 +5,7 @@
 #include "common/encoded_packet.hpp"
 #include "common/playback_clock.hpp"
 #include "common/video_types.hpp"
+#include "network/rtcp_sender_report.hpp"
 #include "renderer/gl_renderer.hpp"
 
 #include <atomic>
@@ -54,8 +55,8 @@ public:
         std::uint32_t clock_rate_hz;
     };
 
-    // Reserved for an RTCP Sender Report mapping. Return nullopt until an
-    // anchor is available. A latency consumer also needs synchronized clocks.
+    // Optional render-thread override for sender time. Return nullopt until
+    // an anchor is available. Sender and receiver clocks must be synchronized.
     using SenderClock = std::function<std::optional<std::chrono::system_clock::time_point>(
         std::uint32_t ssrc, std::uint32_t rtp_timestamp)>;
 
@@ -82,13 +83,15 @@ public:
         std::string rtcp_feedback_host;
         int rtcp_feedback_port = 0;  // Disabled by default.
         std::uint32_t rtcp_feedback_ssrc = 0x50AC7321;
+        int rtcp_sr_port = 0;  // Standalone RTCP control port, 0 = disabled.
+        bool measure_latency = false;
         std::string title = "RTC Video Client - Phase 5";
         // Callbacks run on their respective workers and must not throw.
         // Request callback runs on the RTP worker and must return promptly.
         RequestKeyframeCallback request_keyframe;
         DecoderFactory decoder_factory;
         std::optional<AudioTrack> audio_track;  // Reserved for audio reception.
-        SenderClock sender_clock;               // Reserved for latency measurement.
+        SenderClock sender_clock;
     };
 
     RtcClient();
@@ -127,6 +130,7 @@ private:
     void set_error(const std::string& message);
     std::string error_string() const;
     void capture_screenshot(const std::string& path) const;
+    void record_rtp_latency(const VideoFrame& frame);
     void print_summary() const;
 
     Config config_;
@@ -179,6 +183,16 @@ private:
     bool rtp_mode_ = false;
     int rtp_port_ = 0;
     std::unique_ptr<network::UdpReceiver> rtp_receiver_;  // bound in open_rtp()
+    std::unique_ptr<network::UdpReceiver> rtcp_receiver_;
+    // The network worker owns SR ingestion; the render thread reads the mapping.
+    std::mutex sender_clock_mutex_;
+    network::RtpSenderClock sender_clock_{90000};
+    std::optional<std::uint32_t> sender_clock_ssrc_;
+    std::uint64_t sender_clock_generation_ = 0;
+    std::int64_t last_sr_arrival_us_ = 0;
+    std::int64_t last_latency_attempt_us_ = 0;  // Render thread only.
+    std::uint64_t latency_samples_ = 0;
+    double latency_sum_ms_ = 0.0;
     std::uint64_t rtp_received_ = 0;
     std::uint64_t rtp_delivered_ = 0;
     std::uint64_t rtp_lost_ = 0;

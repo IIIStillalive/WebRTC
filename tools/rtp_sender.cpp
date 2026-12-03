@@ -17,6 +17,7 @@
 //   --pause-at-frame=N   stop sending for --pause-ms after frame N (resume test)
 //   --pause-ms=N         sender pause length in milliseconds
 //   --rtcp-listen=PORT   send synthetic video and listen for keyframe feedback
+//   --rtcp-sr-port=PORT  send periodic SR+SDES to this port on the RTP destination host
 //   --drop-at-frame=N    omit one synthetic access unit (1-based)
 //
 // The equivalent FFmpeg command on a machine that has ffmpeg.exe:
@@ -24,6 +25,7 @@
 
 #include "common/av_raii.hpp"
 #include "network/rtcp_feedback.hpp"
+#include "network/rtcp_sender_report.hpp"
 #include "network/udp_receiver.hpp"
 
 #include <algorithm>
@@ -75,6 +77,7 @@ struct Options {
     int pause_at_frame = 0;
     int pause_ms = 0;
     int rtcp_port = 0;
+    int rtcp_sr_port = 0;
     int drop_at_frame = 0;
 };
 
@@ -129,6 +132,15 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
                 options->duplicate_every = std::atoi(argument.c_str() + std::strlen("--dup-every="));
             } else if (argument.rfind("--reorder-every=", 0) == 0) {
                 options->reorder_every = std::atoi(argument.c_str() + std::strlen("--reorder-every="));
+            } else if (argument.rfind("--rtcp-sr-port=", 0) == 0) {
+                const auto value = std::string_view(argument).substr(std::strlen("--rtcp-sr-port="));
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, options->rtcp_sr_port);
+                if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                    options->rtcp_sr_port < 1 || options->rtcp_sr_port > 65535) {
+                    *error = "invalid RTCP SR destination port";
+                    return false;
+                }
             } else if (argument.rfind("--rtcp-listen=", 0) == 0 ||
                        argument.rfind("--drop-at-frame=", 0) == 0) {
                 const bool listen = argument.rfind("--rtcp-listen=", 0) == 0;
@@ -173,6 +185,11 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
     }
     if (options->drop_at_frame != 0 && options->rtcp_port == 0) {
         *error = "--drop-at-frame requires --rtcp-listen";
+        return false;
+    }
+    if (options->rtcp_sr_port != 0 &&
+        (!options->paced || options->rtcp_sr_port == options->port)) {
+        *error = "RTCP SR requires paced input and a port distinct from RTP";
         return false;
     }
     return true;
@@ -414,7 +431,11 @@ public:
     Sender(const Options& options, std::uint32_t ssrc)
         : options_(options), sequence_(options.sequence_start), ssrc_(ssrc) {}
 
-    bool open_socket(std::string* error) { return socket_.open(options_.host, options_.port, error); }
+    bool open_socket(std::string* error) {
+        return socket_.open(options_.host, options_.port, error) &&
+               (options_.rtcp_sr_port == 0 ||
+                sr_socket_.open(options_.host, options_.rtcp_sr_port, error));
+    }
 
     // Paces on 90 kHz RTP timestamps relative to the first delivered frame.
     void pace(std::uint32_t timestamp90) {
@@ -447,6 +468,44 @@ public:
         if (pacing_started_) {
             start_wall_us_ += pause_us;
         }
+    }
+
+    bool send_report_if_due(std::string* error) {
+        if (options_.rtcp_sr_port == 0 || !pacing_started_ || sent_ == 0) {
+            return true;
+        }
+        const auto wall = std::chrono::system_clock::now();
+        const auto now = now_us();
+        if (last_sr_us_ != 0 && now - last_sr_us_ < 1'000'000) {
+            return true;
+        }
+        using namespace rtc::network;
+        const auto timestamp = first_timestamp90_ +
+                               static_cast<std::uint32_t>((now - start_wall_us_) * 90 / 1000);
+        const auto report = encode_sender_report({ssrc_, to_ntp_timestamp(wall), timestamp,
+                                                  static_cast<std::uint32_t>(sent_),
+                                                  static_cast<std::uint32_t>(bytes_ - 12 * sent_)});
+        // One SDES chunk with one CNAME, followed by END and alignment zeros.
+        const std::string cname = "rtp-sender-" + std::to_string(ssrc_);
+        const auto sdes_size = (11 + cname.size() + 3) / 4 * 4;
+        std::vector<std::uint8_t> compound(report.begin(), report.end());
+        compound.resize(report.size() + sdes_size);
+        auto* sdes = compound.data() + report.size();
+        sdes[0] = 0x81;
+        sdes[1] = 202;
+        sdes[3] = static_cast<std::uint8_t>(sdes_size / 4 - 1);
+        write_u32_be(sdes + 4, ssrc_);
+        sdes[8] = 1;
+        sdes[9] = static_cast<std::uint8_t>(cname.size());
+        std::copy(cname.begin(), cname.end(), sdes + 10);
+        if (!sr_socket_.send(compound, error)) {
+            return false;
+        }
+        last_sr_us_ = now;
+        std::printf("[rtcp] sent SR ssrc=%08x rtp_ts=%u packets=%llu\n",
+                    static_cast<unsigned>(ssrc_), static_cast<unsigned>(timestamp),
+                    static_cast<unsigned long long>(sent_));
+        return true;
     }
 
     // Emits one RTP payload; marker flag is set by the caller for AU boundaries.
@@ -553,6 +612,7 @@ private:
 
     const Options& options_;
     UdpSocket socket_;
+    UdpSocket sr_socket_;
     std::uint16_t sequence_;
     std::uint32_t ssrc_;
     std::optional<std::vector<std::uint8_t>> pending_;
@@ -566,6 +626,7 @@ private:
     bool pacing_started_ = false;
     std::int64_t start_wall_us_ = 0;
     std::uint32_t first_timestamp90_ = 0;
+    std::int64_t last_sr_us_ = 0;
 };
 
 std::vector<NalUnit> split_annex_b(const AVPacket& packet) {
@@ -663,6 +724,9 @@ bool run_feedback_demo(const Options& options, std::string& error) {
                                  timestamp, &error, drop)) {
                     return false;
                 }
+            }
+            if (!sender.send_report_if_due(&error)) {
+                return false;
             }
             if (drop) {
                 std::printf("[sender] injected loss at frame %d\n", options.drop_at_frame);
@@ -872,6 +936,10 @@ int main(int argc, char** argv) {
             }
         }
         sender.count_frame();
+        if (ok && !sender.send_report_if_due(&error)) {
+            std::fprintf(stderr, "[sender] %s\n", error.c_str());
+            ok = false;
+        }
         if (options.pause_at_frame > 0 && options.pause_ms > 0 &&
             sender.frames() == static_cast<std::uint64_t>(options.pause_at_frame)) {
             std::printf("[sender] pausing %d ms after frame %llu\n", options.pause_ms,

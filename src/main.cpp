@@ -10,6 +10,8 @@
 //   --jitter-delay-ms=N       jitter buffer playout delay (default 30)
 //   --idle-exit-ms=N          RTP diagnostics: after the first frame, exit after N ms without packets (0=off)
 //   --rtcp-pli=IP:PORT        send RTCP picture-loss feedback to an explicit IPv4 endpoint
+//   --rtcp-sr-port=PORT       receive Sender Reports on a separate UDP socket
+//   --measure-latency         log sender-to-display estimates when clocks are synchronized
 //   --unpaced                 push packets without the media clock (queue stress)
 //   --pause-after=N           self-test: pause at displayed frame N
 //   --pause-ms=N              self-test: pause duration in milliseconds
@@ -81,6 +83,17 @@ int main(int argc, char** argv) {
                 return EXIT_FAILURE;
             }
             config.rtcp_feedback_host = endpoint.substr(0, separator);
+        } else if (arg.rfind("--rtcp-sr-port=", 0) == 0) {
+            const auto* end = arg.data() + arg.size();
+            const auto parsed = std::from_chars(arg.data() + std::strlen("--rtcp-sr-port="),
+                                                end, config.rtcp_sr_port);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                config.rtcp_sr_port < 1 || config.rtcp_sr_port > 65535) {
+                std::fprintf(stderr, "[app] invalid RTCP SR port\n");
+                return EXIT_FAILURE;
+            }
+        } else if (arg == "--measure-latency") {
+            config.measure_latency = true;
         } else if (arg.rfind("--pause-after=", 0) == 0) {
             config.pause_after_frame = std::atoi(arg.c_str() + std::strlen("--pause-after="));
         } else if (arg.rfind("--pause-ms=", 0) == 0) {
@@ -100,6 +113,15 @@ int main(int argc, char** argv) {
     config.screenshot_path = screenshot_path;
     if (config.rtcp_feedback_port != 0 && config.rtp_port <= 0) {
         std::fprintf(stderr, "[app] --rtcp-pli requires --rtp\n");
+        return EXIT_FAILURE;
+    }
+    if (config.rtcp_sr_port != 0 &&
+        (config.rtp_port <= 0 || config.rtcp_sr_port == config.rtp_port)) {
+        std::fprintf(stderr, "[app] --rtcp-sr-port requires a separate --rtp port\n");
+        return EXIT_FAILURE;
+    }
+    if (config.measure_latency && config.rtcp_sr_port == 0) {
+        std::fprintf(stderr, "[app] --measure-latency requires --rtcp-sr-port\n");
         return EXIT_FAILURE;
     }
 

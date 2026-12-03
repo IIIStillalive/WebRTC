@@ -118,6 +118,13 @@ void RtcClient::rtp_loop(std::stop_token token) {
     network::RtpSource source;
     network::KeyframeFeedbackLimiter feedback_limiter;
     std::optional<std::uint32_t> awaiting_idr_ssrc;
+    std::optional<std::uint32_t> active_ssrc;
+    std::uint32_t active_rtp_timestamp = 0;
+    std::vector<std::uint8_t> control_datagram;
+    bool receive_reports = rtcp_receiver_ != nullptr;
+    if (receive_reports) {
+        std::printf("[rtcp] listening for Sender Reports on UDP %d\n", config_.rtcp_sr_port);
+    }
     network::BufferedPacket held;
     std::int64_t held_arrival_us = 0;
     std::uint64_t generation = 0;
@@ -186,10 +193,60 @@ void RtcClient::rtp_loop(std::stop_token token) {
                             static_cast<unsigned>(header.ssrc),
                             static_cast<unsigned>(held.header.sequence), jitter_discarded);
             }
+            if (!active_ssrc || action == Action::Restart) {
+                active_ssrc = header.ssrc;
+                std::lock_guard lock(sender_clock_mutex_);
+                sender_clock_ssrc_ = active_ssrc;
+                sender_clock_generation_ = generation;
+                sender_clock_.reset();
+                last_sr_arrival_us_ = 0;
+            }
+            active_rtp_timestamp = header.timestamp;
             jitter.push(header, payload.data(), payload.size(), arrival_us);
         }
         if (socket_failed) {
             break;
+        }
+
+        for (int i = 0; receive_reports && i < 8; ++i) {
+            std::size_t size = 0;
+            const auto result = rtcp_receiver_->receive(&control_datagram, &size, 0, &error);
+            if (result == network::ReceiveResult::Error) {
+                std::fprintf(stderr, "[rtcp] SR receive disabled: %s\n", error.c_str());
+                receive_reports = false;
+                break;
+            }
+            if (result == network::ReceiveResult::Timeout) {
+                break;
+            }
+            if (!active_ssrc) {
+                continue;
+            }
+            const auto report = network::parse_sender_report(
+                std::span(control_datagram).first(size), *active_ssrc);
+            if (!report) {
+                continue;
+            }
+            // Delayed reports, including those from a previous incarnation of
+            // this SSRC, must be close to the current RTP timeline.
+            const auto delta = static_cast<std::int32_t>(
+                report->rtp_timestamp - active_rtp_timestamp);
+            if (delta < -90000 || delta > 90000) {
+                continue;
+            }
+            {
+                std::lock_guard lock(sender_clock_mutex_);
+                if (!sender_clock_.update(*report, std::chrono::system_clock::now())) {
+                    continue;
+                }
+                last_sr_arrival_us_ = PlaybackClock::now_us();
+            }
+            std::printf("[rtcp] accepted SR ssrc=%08x rtp_ts=%u ntp=%016llx packets=%u octets=%u\n",
+                        static_cast<unsigned>(report->ssrc),
+                        static_cast<unsigned>(report->rtp_timestamp),
+                        static_cast<unsigned long long>(report->ntp_timestamp),
+                        static_cast<unsigned>(report->packet_count),
+                        static_cast<unsigned>(report->octet_count));
         }
 
         const std::int64_t now_us = PlaybackClock::now_us();
