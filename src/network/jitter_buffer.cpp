@@ -8,19 +8,12 @@ namespace rtc::network {
 JitterBuffer::JitterBuffer(std::size_t capacity, std::int64_t delay_us)
     : capacity_(capacity == 0 ? 1 : capacity), delay_us_(delay_us < 0 ? 0 : delay_us) {}
 
-std::uint64_t JitterBuffer::extend_sequence(std::uint16_t sequence) const {
-    if (!have_reference_) {
-        return sequence;
-    }
-    const std::uint16_t reference = static_cast<std::uint16_t>(newest_extended_ & 0xFFFFu);
+std::int64_t JitterBuffer::extend_sequence(std::uint16_t sequence) const {
+    const auto reference = static_cast<std::uint16_t>(newest_extended_);
     // int16_t difference gives wrap-safe direction: 65535 -> 0 yields +1.
     const std::int16_t difference = static_cast<std::int16_t>(
         static_cast<std::uint16_t>(sequence - reference));
-    const std::int64_t candidate = static_cast<std::int64_t>(newest_extended_) + difference;
-    if (candidate < 0) {
-        return 0;  // older than the 64-bit window; treat as ancient duplicate
-    }
-    return static_cast<std::uint64_t>(candidate);
+    return newest_extended_ + difference;
 }
 
 void JitterBuffer::enforce_capacity() {
@@ -56,7 +49,7 @@ void JitterBuffer::push(const RtpHeader& header, const std::uint8_t* payload,
         return;
     }
 
-    std::uint64_t extended = 0;
+    std::int64_t extended = 0;
     if (!have_reference_) {
         extended = header.sequence;
         have_reference_ = true;
@@ -148,7 +141,7 @@ bool JitterBuffer::pop_lowest(bool ignore_delay, std::int64_t now_us, BufferedPa
         }
 
         if (out->extended_sequence > next_expected_) {
-            stats_.lost += out->extended_sequence - next_expected_;
+            stats_.lost += static_cast<std::uint64_t>(out->extended_sequence - next_expected_);
         }
         next_expected_ = out->extended_sequence + 1;
         last_delivered_ = out->extended_sequence;

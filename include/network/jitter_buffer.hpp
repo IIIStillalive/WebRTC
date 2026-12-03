@@ -14,7 +14,8 @@ namespace rtc::network {
 struct BufferedPacket {
     RtpHeader header;
     std::vector<std::uint8_t> payload;
-    std::uint64_t extended_sequence = 0;
+    // Can be negative when an earlier packet crosses back over the first wrap.
+    std::int64_t extended_sequence = 0;
 };
 
 struct JitterStats {
@@ -28,8 +29,8 @@ struct JitterStats {
 
 // Bounded reordering buffer with a fixed playout delay.
 //
-// Packets are stored by sequence number extended to 64 bits, so 16-bit wrap is
-// handled without special cases. A packet becomes deliverable
+// Packets are ordered by signed 64-bit sequence number, including packets
+// from before the initial wrap that arrive before playout. A packet becomes deliverable
 // delay_us after its arrival; if the next expected sequence is missing by then,
 // the gap is counted as lost and playout continues with the oldest available
 // packet. The buffer never grows past capacity: the oldest packet is moved to a
@@ -62,22 +63,22 @@ private:
         std::int64_t arrival_us = 0;
     };
 
-    std::uint64_t extend_sequence(std::uint16_t sequence) const;
+    std::int64_t extend_sequence(std::uint16_t sequence) const;
     bool pop_lowest(bool ignore_delay, std::int64_t now_us, BufferedPacket* out);
     void enforce_capacity();
 
     const std::size_t capacity_;
     const std::int64_t delay_us_;
 
-    std::map<std::uint64_t, Entry> packets_;
+    std::map<std::int64_t, Entry> packets_;
     std::deque<BufferedPacket> overflow_;
 
     bool have_reference_ = false;
-    std::uint64_t newest_extended_ = 0;
+    std::int64_t newest_extended_ = 0;
     bool have_next_ = false;
-    std::uint64_t next_expected_ = 0;
+    std::int64_t next_expected_ = 0;
     bool have_delivered_ = false;
-    std::uint64_t last_delivered_ = 0;
+    std::int64_t last_delivered_ = 0;
     bool playout_started_ = false;
 
     JitterStats stats_;

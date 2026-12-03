@@ -51,6 +51,27 @@ void jitter_order() {
     check(stats.reordered == 2 && stats.lost == 1 && stats.overflow_dropped == 0);
 }
 
+void jitter_startup_wrap() {
+    JitterBuffer jitter(8, 30);
+    insert(jitter, 0);
+    insert(jitter, 65535);
+    insert(jitter, 65535);  // Duplicate before playout.
+    insert(jitter, 2);
+
+    BufferedPacket packet;
+    check(!jitter.pop_due(129, &packet));
+    check(jitter.pop_due(130, &packet) && packet.header.sequence == 65535);
+    check(jitter.pop_due(130, &packet) && packet.header.sequence == 0);
+    check(jitter.pop_due(130, &packet) && packet.header.sequence == 2);
+    insert(jitter, 1);  // Packet that missed its playout deadline.
+    check(jitter.empty());
+
+    const auto& stats = jitter.stats();
+    check(stats.received == 5 && stats.delivered == 3);
+    check(stats.reordered == 3 && stats.duplicates == 2);
+    check(stats.lost == 1 && stats.overflow_dropped == 0);
+}
+
 void jitter_overflow() {
     JitterBuffer jitter(2, 30);
     for (std::uint16_t sequence = 10; sequence <= 13; ++sequence) {
@@ -165,7 +186,8 @@ void queue_close() {
 
 int main(int argc, char** argv) {
     const std::pair<std::string_view, void (*)()> cases[] = {
-        {"jitter_order", jitter_order}, {"jitter_overflow", jitter_overflow},
+        {"jitter_order", jitter_order}, {"jitter_startup_wrap", jitter_startup_wrap},
+        {"jitter_overflow", jitter_overflow},
         {"h264_assembly", h264_assembly}, {"h264_recovery", h264_recovery},
         {"queue_close", queue_close},
     };
