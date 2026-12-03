@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -23,6 +25,53 @@ constexpr int kVideoPayloadType = 96;
 constexpr std::size_t kMaxAnswerBytes = 64 * 1024;
 constexpr std::size_t kReceiveCapacity = 256;
 constexpr std::size_t kMaxRtpBytes = 65535;
+
+std::string env_value(const char* key) {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    if (_dupenv_s(&value, nullptr, key) != 0) {
+        throw std::runtime_error("could not read ICE environment");
+    }
+    const std::unique_ptr<char, decltype(&std::free)> owned(value, &std::free);
+#else
+    const auto* value = std::getenv(key);
+#endif
+    return value ? value : "";
+}
+
+std::pair<std::string, std::uint16_t> parse_ice_endpoint(std::string_view url,
+                                                         std::string_view scheme) {
+    if (!url.starts_with(scheme)) {
+        throw std::invalid_argument("invalid ICE endpoint");
+    }
+    url.remove_prefix(scheme.size());
+    const auto separator = url.find(':');
+    const auto host = url.substr(0, separator);
+    if (host.empty() || host.size() > 253 ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
+            std::string_view::npos) {
+        throw std::invalid_argument("invalid ICE host");
+    }
+    std::uint16_t port = 3478;
+    if (separator != std::string_view::npos) {
+        const auto value = url.substr(separator + 1);
+        const auto* end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, port);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || port == 0) {
+            throw std::invalid_argument("invalid ICE port");
+        }
+    }
+    return {std::string(host), port};
+}
+
+Configuration ice_configuration() {
+    Configuration config;
+    if (const auto stun = env_value("RTC_WEBRTC_STUN_URL"); !stun.empty()) {
+        auto [host, port] = parse_ice_endpoint(stun, "stun:");
+        config.iceServers.emplace_back(std::move(host), port);
+    }
+    return config;
+}
 
 // Keep the upstream receiver's RTP/RTCP state on its incoming media thread.
 class RtcpSession final : public RtcpReceivingSession {
@@ -107,6 +156,8 @@ int video_payload_type(const Description& answer) {
 }  // namespace
 
 struct WebRtcReceiver::Session {
+    explicit Session(Configuration config) : peer(std::move(config)) {}
+
     PeerConnection peer;
     std::shared_ptr<Track> track;
     std::shared_ptr<BoundedQueue<binary>> packets =
@@ -125,13 +176,15 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         error = "WebRTC receiver is already open";
         return false;
     }
-    error = "could not create a fresh signaling directory";
     try {
+        error = "invalid RTC_WEBRTC_STUN_URL (expected stun:host[:port])";
+        auto config = ice_configuration();
+        error = "could not create a fresh signaling directory";
         if (!std::filesystem::create_directory(directory)) {
             return false;
         }
         error = "could not start the WebRTC video offer";
-        session_ = std::make_unique<Session>();
+        session_ = std::make_unique<Session>(std::move(config));
         auto& peer = session_->peer;
         Description::Video video("video", Description::Direction::RecvOnly);
         video.addH264Codec(kVideoPayloadType);
@@ -160,6 +213,12 @@ bool WebRtcReceiver::connect(const std::filesystem::path& directory,
         if (!offer) {
             throw std::runtime_error(error);
         }
+        const auto candidates = offer->candidates();
+        const auto reflexive = std::ranges::count_if(candidates, [](const Candidate& candidate) {
+            return candidate.type() == Candidate::Type::ServerReflexive;
+        });
+        std::cout << "[webrtc] ICE candidates=" << candidates.size()
+                  << " server-reflexive=" << reflexive << std::endl;
         std::ofstream output(directory / "offer.tmp", std::ios::binary);
         output << offer->generateSdp();
         output.close();
