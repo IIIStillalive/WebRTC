@@ -127,6 +127,15 @@ public:
         return true;
     }
 
+    void discard_pending() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            dropped_.fetch_add(items_.size(), std::memory_order_relaxed);
+            items_.clear();
+        }
+        not_full_.notify_all();
+    }
+
     void close() {
         {
             std::lock_guard<std::mutex> lock(mutex_);

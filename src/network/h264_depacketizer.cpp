@@ -27,7 +27,7 @@ std::uint16_t read_u16(const std::uint8_t* data) {
 
 }  // namespace
 
-void H264Depacketizer::reset() {
+void H264Depacketizer::reset(bool clear_stats) {
     discard_access_unit();
     have_sequence_ = false;
     last_sequence_ = 0;
@@ -35,7 +35,9 @@ void H264Depacketizer::reset() {
     sps_delivered_ = false;
     pps_delivered_ = false;
     need_keyframe_ = true;
-    stats_ = DepacketizerStats{};
+    if (clear_stats) {
+        stats_ = DepacketizerStats{};
+    }
 }
 
 void H264Depacketizer::mark_corrupt() {

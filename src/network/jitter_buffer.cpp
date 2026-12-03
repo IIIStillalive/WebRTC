@@ -8,6 +8,14 @@ namespace rtc::network {
 JitterBuffer::JitterBuffer(std::size_t capacity, std::int64_t delay_us)
     : capacity_(capacity == 0 ? 1 : capacity), delay_us_(delay_us < 0 ? 0 : delay_us) {}
 
+void JitterBuffer::reset_stream() {
+    packets_.clear();
+    overflow_.clear();
+    have_reference_ = false;
+    have_delivered_ = false;
+    playout_started_ = false;
+}
+
 std::int64_t JitterBuffer::extend_sequence(std::uint16_t sequence) const {
     const auto reference = static_cast<std::uint16_t>(newest_extended_);
     // int16_t difference gives wrap-safe direction: 65535 -> 0 yields +1.

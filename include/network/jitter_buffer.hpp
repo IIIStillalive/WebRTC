@@ -52,6 +52,9 @@ public:
     // Pops everything regardless of the playout deadline (shutdown drain).
     bool pop_now(BufferedPacket* out);
 
+    // Discard buffered packets and sequence state while keeping session counters.
+    void reset_stream();
+
     bool empty() const noexcept { return packets_.empty() && overflow_.empty(); }
     std::size_t size() const noexcept { return packets_.size() + overflow_.size(); }
     const JitterStats& stats() const noexcept { return stats_; }

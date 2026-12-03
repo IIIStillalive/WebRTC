@@ -40,7 +40,7 @@ public:
     bool push(const RtpHeader& header, const std::uint8_t* payload, std::size_t size,
               H264AccessUnit* out);
 
-    void reset();
+    void reset(bool clear_stats = true);
 
     const DepacketizerStats& stats() const noexcept { return stats_; }
     bool waiting_for_keyframe() const noexcept { return need_keyframe_; }

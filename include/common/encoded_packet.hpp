@@ -18,6 +18,7 @@ struct EncodedPacket {
     std::int64_t dts = kNoTimestamp;
     std::int64_t duration = 0;
     bool keyframe = false;
+    std::uint64_t stream_generation = 0;
 
     bool empty() const noexcept { return data.empty(); }
 };

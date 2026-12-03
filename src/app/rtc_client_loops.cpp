@@ -4,11 +4,13 @@
 #include "network/h264_depacketizer.hpp"
 #include "network/jitter_buffer.hpp"
 #include "network/rtp_packet.hpp"
+#include "network/rtp_source.hpp"
 #include "network/udp_receiver.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -111,14 +113,15 @@ void RtcClient::rtp_loop(std::stop_token token) {
     network::JitterBuffer jitter(config_.jitter_capacity,
                                  static_cast<std::int64_t>(config_.jitter_delay_ms) * 1000);
     network::H264Depacketizer depacketizer;
+    network::RtpSource source;
+    network::BufferedPacket held;
+    std::int64_t held_arrival_us = 0;
+    std::uint64_t generation = 0;
     std::vector<std::uint8_t> datagram;
     std::size_t datagram_size = 0;
     std::uint64_t malformed = 0;
     std::uint64_t queue_drops = 0;
-    std::uint64_t foreign = 0;
-    std::uint32_t stream_ssrc = 0;
-    std::uint8_t stream_payload_type = 0;
-    bool stream_latched = false;
+    std::uint64_t foreign = 0;  // Packets rejected by source selection or restart probation.
     bool clock_anchored = false;
     bool socket_failed = false;
     auto rate_window_start = std::chrono::steady_clock::now();
@@ -139,8 +142,8 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 socket_failed = true;
                 break;
             }
-            last_rtp_activity_us_.store(PlaybackClock::now_us(),
-                                        std::memory_order_relaxed);
+            const auto arrival_us = PlaybackClock::now_us();
+            last_rtp_activity_us_.store(arrival_us, std::memory_order_relaxed);
             network::RtpHeader header;
             std::string parse_error;
             if (!network::parse_rtp(datagram.data(), datagram_size, &header, &parse_error)) {
@@ -151,20 +154,34 @@ void RtcClient::rtp_loop(std::stop_token token) {
                 }
                 continue;
             }
-            // Latch the first stream's identity. A foreign SSRC or payload type
-            // (another sender, RTCP muxed on the same port) must not share this
-            // stream's sequence space or terminate its access units.
-            if (!stream_latched) {
-                stream_ssrc = header.ssrc;
-                stream_payload_type = header.payload_type;
-                stream_latched = true;
-            } else if (header.ssrc != stream_ssrc ||
-                       header.payload_type != stream_payload_type) {
+            const std::span payload(datagram.data() + header.header_size, header.payload_size);
+            using Action = network::RtpSource::Action;
+            const auto action = source.observe(header, payload, arrival_us);
+            if (action == Action::Drop) {
                 ++foreign;
                 continue;
             }
-            jitter.push(header, datagram.data() + header.header_size, header.payload_size,
-                        PlaybackClock::now_us());
+            if (action == Action::Hold) {
+                held.header = header;
+                held.payload.assign(payload.begin(), payload.end());
+                held_arrival_us = arrival_us;
+                continue;
+            }
+            if (action == Action::Restart) {
+                const auto jitter_discarded = jitter.size();
+                stream_generation_.store(++generation, std::memory_order_release);
+                packet_queue_->discard_pending();
+                frame_queue_->discard_pending();
+                jitter.reset_stream();
+                depacketizer.reset(false);
+                jitter.push(held.header, held.payload.data(), held.payload.size(), held_arrival_us);
+                std::printf("[rtp] sender restart: generation=%llu ssrc=%08x first_seq=%u "
+                            "jitter_discarded=%zu\n",
+                            static_cast<unsigned long long>(generation),
+                            static_cast<unsigned>(header.ssrc),
+                            static_cast<unsigned>(held.header.sequence), jitter_discarded);
+            }
+            jitter.push(header, payload.data(), payload.size(), arrival_us);
         }
         if (socket_failed) {
             break;
@@ -213,6 +230,7 @@ void RtcClient::rtp_loop(std::stop_token token) {
             encoded.pts = static_cast<std::int64_t>(access_unit.rtp_timestamp);
             encoded.dts = encoded.pts;
             encoded.keyframe = access_unit.keyframe;
+            encoded.stream_generation = generation;
 
             // The network thread must stay responsive: bounded retry, then drop
             // the AU rather than blocking receive indefinitely.
@@ -317,7 +335,12 @@ void RtcClient::decoder_loop(std::stop_token token) {
         return;
     }
 
-    const auto sink = [this](VideoFrame&& frame) {
+    std::uint64_t generation = 0;
+    const auto sink = [this, &generation](VideoFrame&& frame) {
+        if (generation != stream_generation_.load(std::memory_order_acquire)) {
+            return;
+        }
+        frame.set_stream_generation(generation);
         frames_decoded_.fetch_add(1, std::memory_order_relaxed);
         if (frames_decoded_.load(std::memory_order_relaxed) == 1) {
             std::printf("[decoder] first frame decoded %dx%d\n", frame.width(), frame.height());
@@ -336,6 +359,22 @@ void RtcClient::decoder_loop(std::stop_token token) {
     std::uint64_t window_frames = frames_decoded_.load(std::memory_order_relaxed);
 
     while (!token.stop_requested() && packet_queue_->pop(packet)) {
+        if (packet.stream_generation != stream_generation_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (packet.stream_generation != generation) {
+            if (!decoder->open(*codec_parameters_, time_base_, &error)) {
+                if (packet.stream_generation != stream_generation_.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                set_error(error);
+                std::fprintf(stderr, "[decoder] reopen failed: %s\n", error.c_str());
+                packet_queue_->close();
+                frame_queue_->close();
+                return;
+            }
+            generation = packet.stream_generation;
+        }
         const auto decode_start = std::chrono::steady_clock::now();
         const auto status = decoder->decode_checked(packet, sink, &error);
         const std::uint64_t decode_us = static_cast<std::uint64_t>(
@@ -346,6 +385,10 @@ void RtcClient::decoder_loop(std::stop_token token) {
         decode_samples_.fetch_add(1, std::memory_order_relaxed);
         ++window_samples;
         window_decode_us += decode_us;
+
+        if (generation != stream_generation_.load(std::memory_order_acquire)) {
+            continue;
+        }
 
         if (status == codec::VideoDecoderBackend::DecodeStatus::Dropped) {
             // A corrupt or rejected AU must not kill the pipeline: count it and

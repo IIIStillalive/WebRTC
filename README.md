@@ -110,12 +110,13 @@ flowchart TD
 ### 常用诊断
 
 - **模拟发送暂停**：给发送端追加 `--pause-at-frame=100 --pause-ms=7000`，对比 5000 ms 空闲退出和禁用空闲退出时的行为。
+- **模拟发送端重启**：让接收端保持运行，发送端退出后等待约 1.2 秒，再启动第二次发送。默认保留 SSRC，追加 `--ssrc=42` 可模拟新 SSRC。接收端打印 `sender restart`，新流显示首帧后打印 `stream generation=1 first frame displayed`。完整命令见 [T02 验证记录](plan/t02_sender_restart.md)。
 - **模拟包异常**：发送端支持 `--drop-every=N`、`--dup-every=N`、`--reorder-every=N` 和 `--seq-start=N`。接收端会报告丢包、重复包和乱序包计数，以及需要等待 IDR 的次数。
 - **检查队列压力**：运行 `rtc_video_engine.exe test.mp4 shaders 120 --unpaced --packet-capacity=4 --frame-capacity=2`。默认压缩包队列容量为 24，解码帧队列容量为 3。
 - **检查媒体和解码**：`probe_media.exe test.mp4` 打印媒体信息，`dump_first_frame.exe test.mp4 decoded` 导出 Y/U/V 三个 PGM 平面，`make_reschange_media.exe reschange.ts` 生成分辨率切换测试片段。
 
 ## 当前限制与扩展
 
-RTP 输入需要带内 SPS/PPS，丢包后可能要等下一个可解码的 IDR。当前接收端固定使用首个流的 SSRC 和 payload type，发送端重启仍有已知限制。开播前的乱序缓冲可以处理初始序号回绕，例如先收到 `0`、随后收到 `65535` 时仍按 `65535 → 0` 交付。RTP 停止时 FFmpeg 中尚未输出的末尾帧可能缺失，日志里的播放漂移也只以媒体时间轴为基准。
+RTP 输入需要带内 SPS/PPS，丢包后可能要等下一个可解码的 IDR。开播前的乱序缓冲可以处理初始序号回绕，例如先收到 `0`、随后收到 `65535` 时仍按 `65535 → 0` 交付。发送端重启通过静默时间、SSRC、序号和媒体时间戳识别，适用条件见 [T02 验证记录](plan/t02_sender_restart.md)。RTP 停止时 FFmpeg 中尚未输出的末尾帧可能缺失，重启前后的播放漂移需要按各自时间轴解读。
 
 `RtcClient::Config` 提供关键帧请求回调和解码器工厂，预留音频轨道和发送端时钟接口。后续实现及验收条件见 [TASK.md](TASK.md)。线程所有权、缓冲区和阶段验证详见 [架构说明](plan/architecture.md) 与 [阶段报告](plan/phase5_report.md)。

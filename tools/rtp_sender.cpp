@@ -9,6 +9,7 @@
 // Flags:
 //   --mtu=N              maximum datagram size (default 1200)
 //   --seq-start=N        first RTP sequence number (e.g. 65530 to test wrap)
+//   --ssrc=N             unsigned decimal RTP stream identifier
 //   --unpaced            send as fast as possible (default: media-time pacing)
 //   --drop-every=N       do not send every Nth generated packet (loss test)
 //   --dup-every=N        send every Nth packet twice (duplicate test)
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -58,6 +61,7 @@ struct Options {
     int port = 5004;
     int mtu = 1200;
     std::uint16_t sequence_start = 0;
+    std::uint32_t ssrc = 0x5A17BEEFu;
     bool paced = true;
     int drop_every = 0;
     int duplicate_every = 0;
@@ -103,6 +107,14 @@ bool parse_options(int argc, char** argv, Options* options, std::string* error) 
             } else if (argument.rfind("--seq-start=", 0) == 0) {
                 options->sequence_start = static_cast<std::uint16_t>(
                     std::strtoul(argument.c_str() + std::strlen("--seq-start="), nullptr, 10));
+            } else if (argument.rfind("--ssrc=", 0) == 0) {
+                const auto value = std::string_view(argument).substr(7);
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, options->ssrc);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                    *error = "invalid SSRC";
+                    return false;
+                }
             } else if (argument.rfind("--drop-every=", 0) == 0) {
                 options->drop_every = std::atoi(argument.c_str() + std::strlen("--drop-every="));
             } else if (argument.rfind("--dup-every=", 0) == 0) {
@@ -577,7 +589,7 @@ int main(int argc, char** argv) {
                 static_cast<int>(parameter_sets.size()), length_size, options.host.c_str(),
                 options.port, options.mtu, options.paced ? "paced" : "unpaced");
 
-    Sender sender(options, 0x5A17BEEFu);
+    Sender sender(options, options.ssrc);
     if (!sender.open_socket(&error)) {
         std::fprintf(stderr, "[sender] %s\n", error.c_str());
         return 1;

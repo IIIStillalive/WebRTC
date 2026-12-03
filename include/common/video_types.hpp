@@ -93,6 +93,10 @@ public:
     // Presentation time in microseconds on the media timeline (kNoTimestamp when
     // the decoder could not derive one).
     std::int64_t pts_us() const noexcept { return pts_us_; }
+    std::uint64_t stream_generation() const noexcept { return stream_generation_; }
+    void set_stream_generation(std::uint64_t generation) noexcept {
+        stream_generation_ = generation;
+    }
 
     const AVFrame* get() const noexcept { return frame_.get(); }
     AVFrame* get() noexcept { return frame_.get(); }
@@ -124,6 +128,7 @@ public:
 private:
     AvFramePtr frame_;
     std::int64_t pts_us_ = 0;
+    std::uint64_t stream_generation_ = 0;
 };
 
 }  // namespace rtc

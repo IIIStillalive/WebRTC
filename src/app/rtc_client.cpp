@@ -392,6 +392,8 @@ int RtcClient::run() {
     const auto run_start = std::chrono::steady_clock::now();
 
     VideoFrame pending;
+    std::uint64_t anchored_generation = 0;
+    std::uint64_t displayed_generation = 0;
     std::uint64_t displayed = 0;
     std::uint64_t window_displayed = 0;
     bool first_frame_reported = false;
@@ -436,6 +438,10 @@ int RtcClient::run() {
         }
 
         if (pending.valid()) {
+            if (pending.stream_generation() != stream_generation_.load(std::memory_order_acquire)) {
+                pending = VideoFrame{};
+                continue;
+            }
             if (clock_.paused()) {
                 glfwWaitEventsTimeout(0.02);
                 continue;
@@ -444,7 +450,12 @@ int RtcClient::run() {
             // RTP timestamps follow the sender's capture clock. A large jump
             // (burst backlog, sender restart, post-loss IDR) invalidates the
             // current media->wall mapping; re-anchor so presentation resumes now.
-            if (rtp_mode_ && displayed > 0) {
+            if (pending.stream_generation() != anchored_generation) {
+                clock_.reanchor(pending.pts_us());
+                anchored_generation = pending.stream_generation();
+                ++display_reanchors_;
+            } else if (rtp_mode_ && displayed > 0 &&
+                       pending.stream_generation() == displayed_generation) {
                 const std::int64_t gap =
                     pending.pts_us() - last_display_pts_us_.load(std::memory_order_relaxed);
                 if (gap > kDiscontinuityThresholdUs || gap < -kDiscontinuityThresholdUs) {
@@ -479,6 +490,9 @@ int RtcClient::run() {
                     if (frame_queue_->try_pop_latest(latest, &skipped)) {
                         display_stale_drops_ += skipped + 1;
                         pending = std::move(latest);
+                        if (pending.stream_generation() != anchored_generation) {
+                            continue;
+                        }
                     }
                     clock_.reanchor(pending.pts_us());
                     ++display_late_resyncs_;
@@ -499,6 +513,10 @@ int RtcClient::run() {
                         pending = std::move(latest);
                         continue;
                     }
+                }
+                if (pending.stream_generation() != stream_generation_.load(std::memory_order_acquire)) {
+                    pending = VideoFrame{};
+                    continue;
                 }
                 if (!pending.is_yuv420p()) {
                     std::fprintf(stderr, "[render] decoded frame is not YUV420P\n");
@@ -544,10 +562,14 @@ int RtcClient::run() {
                     first_display_wall_us_.store(display_wall, std::memory_order_relaxed);
                 }
                 last_display_wall_us_.store(display_wall, std::memory_order_relaxed);
-                pending = VideoFrame{};
-
                 renderer_.draw();
                 glfwSwapBuffers(window_);
+                if (pending.stream_generation() != displayed_generation) {
+                    displayed_generation = pending.stream_generation();
+                    std::printf("[render] stream generation=%llu first frame displayed\n",
+                                static_cast<unsigned long long>(displayed_generation));
+                }
+                pending = VideoFrame{};
                 ++displayed;
                 ++window_displayed;
                 frames_displayed_.store(displayed, std::memory_order_relaxed);

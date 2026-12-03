@@ -24,6 +24,7 @@ public:
     };
 
     virtual ~VideoDecoderBackend() = default;
+    // Reopening starts a fresh stream and discards buffered output.
     virtual bool open(const AVCodecParameters& parameters, AVRational time_base,
                       std::string* error) = 0;
     virtual DecodeStatus decode_checked(const EncodedPacket& packet, const FrameSink& sink,

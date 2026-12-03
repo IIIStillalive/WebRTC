@@ -189,6 +189,7 @@ private:
     std::uint64_t rtp_queue_drops_ = 0;
     std::uint64_t rtp_keyframe_waits_ = 0;
     std::atomic<std::int64_t> last_rtp_activity_us_{0};
+    std::atomic<std::uint64_t> stream_generation_{0};
 
     std::atomic<std::int64_t> first_display_pts_us_{0};
     std::atomic<std::int64_t> last_display_pts_us_{0};
