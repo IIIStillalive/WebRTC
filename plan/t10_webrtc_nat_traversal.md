@@ -16,7 +16,9 @@
 | 默认 WebRTC 模式与两套 CTest | 未配置外部 ICE 服务时，Edge 同机播放仍显示 30 帧。默认构建与 WebRTC 构建各 12/12 通过 | `temp/t10-local-regression.log`、`temp/t10-default-ctest.log`、`temp/t10-webrtc-ctest.log` |
 | `python temp/t09-rtp.py build-ninja/t09-nmake temp/t10-rtp.log` | 裸 RTP 播放 30 帧，发送与接收进程均退出 0 | `temp/t10-rtp.log` |
 
-## 双网验收待办
+## 双网复测步骤
+
+2026-12-08 确认结项。T10 以代码审查和同机实测结果交付，双端跨网直连与中继测试本次跳过。以下保留后续复测步骤。
 
 1. 在独立网络上各启动一个端点，例如原生播放器接固定宽带，Edge 接手机数据网络。为双方配置可访问的 STUN，播放器使用环境变量，Edge 在本地测试页面的 `RTCPeerConnection` 配置中设置 `iceServers`。按 T09 的完整 SDP 流程，经受控通道交换 offer 和 answer。
 2. 直连用例关闭 TURN。核对选中的候选对没有 relay，且路径通过实际 NAT 映射或探测获得的候选。记录两端候选类型、DTLS 状态、显示帧数及退出码。

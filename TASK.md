@@ -1,6 +1,6 @@
 # 剩余功能开发计划
 
-- **状态：T01–T09 已验收并合入本地 `main`，T10 已通过同机 STUN/TURN 验证，等待双网实测。** [T01](plan/t01_startup_wrap.md) · [T02](plan/t02_sender_restart.md) · [T03](plan/t03_rtcp_keyframe_feedback.md) · [T04](plan/t04_sender_clock.md) · [T05](plan/t05_rtp_audio_playback.md) · [T06](plan/t06_av_sync.md) · [T07](plan/t07_windows_hw_decode.md) · [T08](plan/t08_webrtc_interoperability.md) · [T09](plan/t09_webrtc_browser_video.md) · [T10](plan/t10_webrtc_nat_traversal.md)
+- **状态：项目已结项。T01–T09 已验收，T10 通过代码审查和同机 STUN/TURN 实测。按结项决定，双端跨网测试本次跳过。** [T01](plan/t01_startup_wrap.md) · [T02](plan/t02_sender_restart.md) · [T03](plan/t03_rtcp_keyframe_feedback.md) · [T04](plan/t04_sender_clock.md) · [T05](plan/t05_rtp_audio_playback.md) · [T06](plan/t06_av_sync.md) · [T07](plan/t07_windows_hw_decode.md) · [T08](plan/t08_webrtc_interoperability.md) · [T09](plan/t09_webrtc_browser_video.md) · [T10](plan/t10_webrtc_nat_traversal.md)
 - **当前基线：** `18decb8`，Phase 0–5 已纳入 `main`。
 - **范围：** P0 修复现有 RTP 接收问题，P1 补齐已预留功能，P2 为浏览器互通单独确认范围。原始项目需求见 [项目需求](plan/original_project_brief.md)，基线验证见 [Phase 5 报告](plan/phase5_report.md)。
 

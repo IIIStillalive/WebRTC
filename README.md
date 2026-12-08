@@ -111,7 +111,7 @@ Rename-Item "$signal/answer.tmp" 'answer.sdp'
 | `RTC_WEBRTC_TURN_USERNAME`、`RTC_WEBRTC_TURN_PASSWORD` | TURN 服务签发的短时凭据。只通过进程环境传入 |
 | `RTC_WEBRTC_ICE_POLICY` | 默认 `all`。设为 `relay` 时，原生端只发布本地 relay 候选，且只有 ICE 提名的本地候选确实为 relay 才开始播放 |
 
-原生端日志会记录收集到的候选数量和最终候选对类型。本机 TURN 已实际中继播放，两个独立网络之间的直连和中继仍需现场验证。跨网步骤见 [T10 验证记录](plan/t10_webrtc_nat_traversal.md)。
+原生端日志会记录收集到的候选数量和最终候选对类型。本机 TURN 已实际中继播放。本次结项跳过两个独立网络之间的直连与中继测试。实测结果和跨网复测步骤见 [T10 验证记录](plan/t10_webrtc_nat_traversal.md)。
 
 ## 完整示例：本机 RTP 收发与超时退出
 
